@@ -1,14 +1,16 @@
 name: Deploy Oracle POC
-# Manual fallback workflow; Oracle repo watcher now handles routine auto deploys.
 
 on:
+  push:
+    branches:
+      - checkpoint/poc-playground-redesign-20260601
   workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
-  ORACLE_HOST: 132.145.144.226
+  ORACLE_HOST: ${{ secrets.ORACLE_HOST || '129.158.54.236' }}
   ORACLE_USER: ubuntu
   REPO_NAME: cloudsight-poc-hybrid
   ARCHIVE_NAME: cloudsight-poc-hybrid.tar.gz
@@ -30,6 +32,10 @@ jobs:
 
       - name: Configure SSH
         run: |
+          test -n "${{ secrets.ORACLE_SSH_KEY }}" || {
+            echo "Missing required repository secret ORACLE_SSH_KEY"
+            exit 1
+          }
           mkdir -p ~/.ssh
           cat <<'EOF' > ~/.ssh/oracle_deploy_key
           ${{ secrets.ORACLE_SSH_KEY }}
@@ -55,7 +61,7 @@ jobs:
 
             mkdir -p "$ROOT/$REPO"
             tar -xzf "$ARCHIVE" -C "$STAGE"
-            rsync -a --delete "$STAGE"/ "$ROOT/$REPO"/
+            rsync -a --delete --exclude .git "$STAGE"/ "$ROOT/$REPO"/
             rm -rf "$STAGE" "$ARCHIVE"
 
             cd "$ROOT/oracle-cloudsight-stack"
