@@ -59,8 +59,9 @@ jobs:
             rm -rf "$STAGE" "$ARCHIVE"
 
             cd "$ROOT/oracle-cloudsight-stack"
+            "$ROOT/dargio-cloudsight-backend/deploy/oracle-cloudsight-stack/scripts/billing-gate.sh" running
             docker compose build cloudsight-poc-hybrid
-            docker compose up -d cloudsight-poc-hybrid
+            docker compose up -d --no-build --no-deps cloudsight-poc-hybrid
             docker compose ps cloudsight-poc-hybrid
           '
           EOF
