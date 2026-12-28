@@ -196,7 +196,7 @@ public class CloudSightHybridClient {
         overview.put("application", "cloudsight-poc-hybrid");
         overview.put("mode", "hybrid-premium-console");
         overview.put("cloudSightBaseUrl", baseUrl);
-        overview.put("cloudSightWorkspace", workspaceEmail);
+        overview.put("cloudSightWorkspace", "Demo workspace");
         overview.put("collectors", List.of(
                 collectorInfo("AWS", awsCollectorUrl, List.of("S3", "Lambda", "EC2 + EBS", "RDS", "API Gateway", "CloudFront", "DynamoDB", "SQS + SNS")),
                 collectorInfo("GCP", gcpCollectorUrl, List.of("Cloud Storage", "Gemini", "Vision", "Cloud Run", "GKE runtime", "BigQuery", "Pub/Sub")),
@@ -247,7 +247,7 @@ public class CloudSightHybridClient {
                 fallback.put("auth", "DEFERRED");
                 fallback.put("readbackMode", "UNAVAILABLE");
                 fallback.put("message", "CloudSight workspace readback is temporarily unavailable, usually because the shared demo auth is being rate-limited. Live provider calls and collector dispatch can still succeed.");
-                fallback.put("error", error.getMessage());
+                fallback.put("error", publicFailure(error));
             }
             overview.put("cloudSight", fallback);
         }
@@ -460,7 +460,7 @@ public class CloudSightHybridClient {
                     "runId", runId,
                     "status", "ERROR",
                     "provider", normalizedProvider,
-                    "message", error.getMessage(),
+                    "message", !allowProviderWriteTests ? "Provider-write live tests are disabled." : !isProviderConfigured(normalizedProvider) ? "Live provider credentials are not configured." : publicFailure(error),
                     "scenario", scenarioView(scenario),
                     "wizard", wizard
             );
@@ -476,7 +476,7 @@ public class CloudSightHybridClient {
                     "integrationOption", "hybrid",
                     "status", "ERROR",
                     "stage", "workspace-authentication",
-                    "message", error.getMessage(),
+                    "message", publicFailure(error),
                     "audit", audit()
             );
         }
@@ -510,7 +510,7 @@ public class CloudSightHybridClient {
         } catch (RestClientException error) {
             authStatus = Map.of(
                     "status", "RATE_LIMITED",
-                    "message", error.getMessage()
+                    "message", publicFailure(error)
             );
         }
 
@@ -597,7 +597,7 @@ public class CloudSightHybridClient {
         } catch (RestClientException error) {
             return Map.of(
                     "status", "ERROR",
-                    "message", error.getMessage(),
+                    "message", publicFailure(error),
                     "page", safePage,
                     "size", safeSize,
                     "count", 0,
@@ -634,7 +634,7 @@ public class CloudSightHybridClient {
             } catch (RestClientException error) {
                 lastError = error;
                 record("hybrid", "POST", loginUrl, Map.of("Content-Type", "application/json"), Map.of("email", "REDACTED", "password", "REDACTED"), 0, Map.of(
-                        "error", error.getMessage(),
+                        "error", publicFailure(error),
                         "attempt", attempt
                 ));
                 if (!isRetryable(error) || attempt == 4) {
@@ -682,7 +682,7 @@ public class CloudSightHybridClient {
                     }
                     results.add(postJson(baseUrl + "/api/connections", token, connectionTemplate(provider)));
             } catch (RestClientException error) {
-                results.add(Map.of("status", "ERROR", "provider", provider, "error", error.getMessage()));
+                results.add(Map.of("status", "ERROR", "provider", provider, "error", publicFailure(error)));
             }
         }
         return results;
@@ -703,7 +703,7 @@ public class CloudSightHybridClient {
         try {
             response = restTemplate.exchange(url, HttpMethod.GET, entity, Map.class);
         } catch (RestClientException error) {
-            record("hybrid", "GET", url, Map.of("Authorization", "Bearer REDACTED"), Map.of(), 0, Map.of("error", error.getMessage()));
+            record("hybrid", "GET", url, Map.of("Authorization", "Bearer REDACTED"), Map.of(), 0, Map.of("error", publicFailure(error)));
             throw error;
         }
         record("hybrid", "GET", url, Map.of("Authorization", "Bearer REDACTED"), Map.of(), response.getStatusCode().value(), response.getBody());
@@ -719,7 +719,7 @@ public class CloudSightHybridClient {
         try {
             response = restTemplate.exchange(url, HttpMethod.POST, entity, Map.class);
         } catch (RestClientException error) {
-            record("hybrid", "POST", url, Map.of("Authorization", "Bearer REDACTED", "Content-Type", "application/json"), body, 0, Map.of("error", error.getMessage()));
+            record("hybrid", "POST", url, Map.of("Authorization", "Bearer REDACTED", "Content-Type", "application/json"), body, 0, Map.of("error", publicFailure(error)));
             throw error;
         }
         record("hybrid", "POST", url, Map.of("Authorization", "Bearer REDACTED", "Content-Type", "application/json"), body, response.getStatusCode().value(), response.getBody());
@@ -793,14 +793,14 @@ public class CloudSightHybridClient {
                         "provider", provider,
                         "payload", body,
                         "attempt", attempt
-                ), 0, Map.of("error", error.getMessage()));
+                ), 0, Map.of("error", publicFailure(error)));
                 if (!isRetryableCollectorError(error) || attempt == COLLECTOR_PROXY_ATTEMPTS) {
                     return Map.of(
                             "provider", provider,
                             "status", isRetryableCollectorError(error) ? "RATE_LIMITED" : "ERROR",
                             "collectorUrl", url,
                             "attempts", attempt,
-                            "error", error.getMessage()
+                            "error", publicFailure(error)
                     );
                 }
                 sleep(attempt * 3000L);
@@ -811,7 +811,7 @@ public class CloudSightHybridClient {
                 "status", "ERROR",
                 "collectorUrl", url,
                 "attempts", COLLECTOR_PROXY_ATTEMPTS,
-                "error", lastError == null ? "Collector dispatch failed" : lastError.getMessage()
+                "error", lastError == null ? "Collector dispatch failed" : publicFailure(lastError)
         );
     }
 
@@ -875,7 +875,7 @@ public class CloudSightHybridClient {
                         "provider", provider,
                         "jobId", jobId,
                         "pollAttempt", pollAttempt
-                ), 0, Map.of("error", error.getMessage()));
+                ), 0, Map.of("error", publicFailure(error)));
                 if (!isRetryableCollectorError(error) && !isCollectorStatusNotFound(error)) {
                     return Map.of(
                             "provider", provider,
@@ -885,7 +885,7 @@ public class CloudSightHybridClient {
                             "jobId", jobId,
                             "attempts", postAttempt,
                             "pollAttempts", pollAttempt,
-                            "error", error.getMessage(),
+                            "error", publicFailure(error),
                             "result", acceptedPayload
                     );
                 }
@@ -900,7 +900,7 @@ public class CloudSightHybridClient {
                 "jobId", jobId,
                 "attempts", postAttempt,
                 "pollAttempts", COLLECTOR_STATUS_ATTEMPTS,
-                "error", lastError == null ? "Collector job is still running" : lastError.getMessage(),
+                "error", lastError == null ? "Collector job is still running" : publicFailure(lastError),
                 "result", acceptedPayload
         );
     }
@@ -930,13 +930,13 @@ public class CloudSightHybridClient {
                 record("hybrid-collector-warmup", "GET", healthUrl, Map.of(), Map.of(
                         "provider", provider,
                         "attempt", attempt
-                ), 0, Map.of("error", error.getMessage()));
+                ), 0, Map.of("error", publicFailure(error)));
             }
             sleep(COLLECTOR_WAKE_DELAY_MS);
         }
 
         if (lastError != null) {
-            throw new IllegalStateException("The " + provider + " collector did not become ready in time: " + lastError.getMessage(), lastError);
+            throw new IllegalStateException("The " + provider + " collector did not become ready in time: " + publicFailure(lastError), lastError);
         }
         throw new IllegalStateException("The " + provider + " collector did not become ready in time.");
     }
@@ -994,7 +994,7 @@ public class CloudSightHybridClient {
                     "inputUnits", body.getInputUnits(),
                     "outputUnits", body.getOutputUnits(),
                     "timestamp", body.getTimestamp()
-            ), 0, Map.of("error", error.getMessage()));
+            ), 0, Map.of("error", publicFailure(error)));
             return Map.of(
                     "status", "ERROR",
                     "request", Map.of(
@@ -1002,7 +1002,7 @@ public class CloudSightHybridClient {
                             "inputEndpoint", body.getInputEndpoint(),
                             "outputEndpoint", body.getOutputEndpoint()
                     ),
-                    "error", error.getMessage()
+                    "error", publicFailure(error)
             );
         }
         record("hybrid", "POST", url, Map.of("X-API-KEY", mask(apiKey), "Content-Type", "application/json"), Map.of(
@@ -1024,7 +1024,7 @@ public class CloudSightHybridClient {
         try {
             response = restTemplate.exchange(url, HttpMethod.GET, entity, Map.class);
         } catch (RestClientException error) {
-            record("hybrid-readback", "GET", url, Map.of("X-API-KEY", mask(apiKey)), Map.of(), 0, Map.of("error", error.getMessage()));
+            record("hybrid-readback", "GET", url, Map.of("X-API-KEY", mask(apiKey)), Map.of(), 0, Map.of("error", publicFailure(error)));
             throw error;
         }
         record("hybrid-readback", "GET", url, Map.of("X-API-KEY", mask(apiKey)), Map.of(), response.getStatusCode().value(), response.getBody());
@@ -1046,7 +1046,7 @@ public class CloudSightHybridClient {
             return Map.of(
                     "key", key,
                     "status", "ERROR",
-                    "error", error.getMessage()
+                    "error", publicFailure(error)
             );
         }
     }
@@ -1162,16 +1162,59 @@ public class CloudSightHybridClient {
         Map<String, Object> event = new LinkedHashMap<>();
         event.put("integrationOption", integrationOption);
         event.put("method", method);
-        event.put("url", url);
-        event.put("headers", headers);
-        event.put("requestBody", requestBody);
+        event.put("url", publicAuditUrl(integrationOption, url));
+        event.put("headers", Map.of());
+        event.put("requestBody", Map.of());
         event.put("responseStatus", status);
-        event.put("responseBody", responseBody);
+        event.put("responseBody", publicAuditEvidence(responseBody));
         Map<String, Object> context = auditContext.get();
         if (context != null && !context.isEmpty()) {
             event.putAll(context);
         }
         auditTrailService.record(event);
+    }
+
+    // Demo audit is a public evidence view, not a raw transport or credential log.
+    private String publicAuditUrl(String integrationOption, String value) {
+        if ("aws-live-call".equals(integrationOption)) return "https://amazonaws.com/REDACTED";
+        if ("gcp-live-call".equals(integrationOption)) return "https://googleapis.com/REDACTED";
+        if ("azure-live-call".equals(integrationOption)) return "https://blob.core.windows.net/REDACTED";
+        if ("openai-live-call".equals(integrationOption)) return "https://api.openai.com/REDACTED";
+        try {
+            URI uri = URI.create(value);
+            if (uri.getHost() == null || uri.getScheme() == null) return "Endpoint unavailable";
+            return new URI(uri.getScheme(), null, uri.getHost(), uri.getPort(), uri.getPath(), null, null).toString();
+        } catch (Exception invalid) {
+            return "Endpoint unavailable";
+        }
+    }
+
+    private String publicFailure(Throwable error) {
+        if (error instanceof org.springframework.web.client.RestClientResponseException http)
+            return "Upstream request failed (HTTP " + http.getStatusCode().value() + ").";
+        return "Upstream request failed or was unavailable.";
+    }
+
+    private Map<String, Object> publicAuditEvidence(Object body) {
+        Map<String,Object> source = CollectorEvidence.map(body);
+        Map<String,Object> evidence = new LinkedHashMap<>();
+        for (String key : List.of("status", "state")) {
+            String value = CollectorEvidence.status(source.get(key));
+            if (List.of("SUCCESS", "ACCEPTED", "PENDING", "RUNNING", "COMPLETED", "ERROR", "RATE_LIMITED", "SKIPPED", "DRY_RUN", "NOT_FOUND").contains(value))
+                evidence.put(key, value);
+        }
+        long stored = CollectorEvidence.stored(source);
+        if (stored >= 0) evidence.put("response", Map.of("status", "SUCCESS", "stored", stored));
+        if (source.get("result") instanceof Map<?,?>) {
+            Map<String,Object> result = CollectorEvidence.map(source.get("result"));
+            Map<String,Object> nested = new LinkedHashMap<>();
+            String resultStatus = CollectorEvidence.status(result.get("status"));
+            if (List.of("SUCCESS", "ERROR", "RATE_LIMITED").contains(resultStatus)) nested.put("status", resultStatus);
+            long resultStored = CollectorEvidence.stored(result);
+            if (resultStored >= 0) nested.put("response", Map.of("status", "SUCCESS", "stored", resultStored));
+            evidence.put("result", nested);
+        }
+        return evidence;
     }
 
     private Map<String, Object> collectorInfo(String provider, String collectorUrl, List<String> families) {
@@ -1246,7 +1289,7 @@ public class CloudSightHybridClient {
                         scenario,
                         dispatch,
                         "Direct collector readback was unavailable.",
-                        error.getMessage()
+                        publicFailure(error)
                 );
             }
         }
@@ -1268,7 +1311,7 @@ public class CloudSightHybridClient {
                             scenario,
                             dispatch,
                             "Workspace readback was unavailable after retries.",
-                            error.getMessage()
+                            publicFailure(error)
                     );
                 }
             }
@@ -1277,7 +1320,7 @@ public class CloudSightHybridClient {
                 scenario,
                 dispatch,
                 "Workspace readback did not match the current receipt row IDs.",
-                lastError == null ? "Verification could not confirm the latest row yet." : lastError.getMessage()
+                lastError == null ? "Verification could not confirm the latest row yet." : publicFailure(lastError)
         );
     }
 
@@ -1324,7 +1367,7 @@ public class CloudSightHybridClient {
                     scenario,
                     dispatch,
                     "Collector readback did not match the current receipt row IDs.",
-                    lastError == null ? "Collector readback returned no matching rows yet." : lastError.getMessage()
+                    lastError == null ? "Collector readback returned no matching rows yet." : publicFailure(lastError)
             );
         }
         return Map.of(
@@ -1898,14 +1941,14 @@ public class CloudSightHybridClient {
 
     private Map<String, Object> liveResourceSummary(String key1, String value1) {
         Map<String, Object> summary = new LinkedHashMap<>();
-        summary.put(key1, configured(value1) ? value1 : "Missing");
+        summary.put(key1, configured(value1) ? "Configured" : "Missing");
         return summary;
     }
 
     private Map<String, Object> liveResourceSummary(String key1, String value1, String key2, String value2) {
         Map<String, Object> summary = new LinkedHashMap<>();
-        summary.put(key1, configured(value1) ? value1 : "Missing");
-        summary.put(key2, configured(value2) ? value2 : "Missing");
+        summary.put(key1, configured(value1) ? "Configured" : "Missing");
+        summary.put(key2, configured(value2) ? "Configured" : "Missing");
         return summary;
     }
 
@@ -1928,8 +1971,8 @@ public class CloudSightHybridClient {
             record(integrationOption, request.method(), request.uri().toString(), Map.of("Authorization", redactAuthorization(request), "Content-Type", headerValue(request, "Content-Type")), Map.of(), response.statusCode(), truncate(response.body()));
             return response;
         } catch (Exception error) {
-            record(integrationOption, request.method(), request.uri().toString(), Map.of("Authorization", redactAuthorization(request), "Content-Type", headerValue(request, "Content-Type")), Map.of(), 0, Map.of("error", error.getMessage()));
-            throw new IllegalStateException("Live provider call failed: " + error.getMessage(), error);
+            record(integrationOption, request.method(), request.uri().toString(), Map.of("Authorization", redactAuthorization(request), "Content-Type", headerValue(request, "Content-Type")), Map.of(), 0, Map.of("error", publicFailure(error)));
+            throw new IllegalStateException("Live provider call failed: " + publicFailure(error), error);
         }
     }
 
@@ -2166,7 +2209,7 @@ public class CloudSightHybridClient {
         if (value.length() <= 8) {
             return "****";
         }
-        return value.substring(0, 4) + "..." + value.substring(value.length() - 4);
+        return "REDACTED";
     }
 
     private boolean isRetryable(RestClientException error) {
