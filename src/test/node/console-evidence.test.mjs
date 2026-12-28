@@ -114,3 +114,15 @@ test("empty configured demo set cannot report success or retain prior current ru
  assert.match(node("runStatusBanner").textContent,/No configured live providers.*no storage or verification/);
  assert.match(node("runStatusBanner").className,/warn/);
 });
+
+
+test("static playground copy distinguishes evidence and live actions, with refreshed asset version",()=>{
+ const html=readFileSync(new URL("../../main/resources/static/console.html",import.meta.url),"utf8");
+ assert.match(html,/console\.js\?v=23/);
+ assert.match(html,/independently verified rows, ingestion receipts/);
+ assert.match(html,/live provider actions may incur charges/i);
+ assert.match(html,/A receipt alone is not\s+verified storage/);
+ assert.match(html,/id="apiExplorerStatus" class="status-chip">Not run/);
+ assert.match(html,/id="apiExplorerLatency" class="muted">—/);
+ assert.doesNotMatch(html,/Each test uses bundled provider-style|shows the stored CloudSight row|>200 OK<|>317 ms</);
+});
