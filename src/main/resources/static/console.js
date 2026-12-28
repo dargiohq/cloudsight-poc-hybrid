@@ -531,6 +531,23 @@ function providerLabel(provider) {
   return provider === "AZURE" ? "Azure" : provider;
 }
 
+function safeHttpUrl(value) {
+  // Only absolute web URLs without embedded credentials become clickable.
+  if (typeof value !== "string" || !/^https?:\/\//i.test(value) || /[\u0000-\u001f\u007f]/u.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return (url.protocol === "https:" || url.protocol === "http:") && url.hostname && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function collectorEndpointMarkup(value) {
+  const url = safeHttpUrl(value);
+  return url ? `<a class="meta-item-value is-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(shortUrl(url))}</a>`
+    : `<span class="meta-item-value">Collector URL unavailable</span>`;
+}
+
 function shortUrl(value) {
   try {
     const url = new URL(String(value));
@@ -647,7 +664,7 @@ function renderHeroStats(overview) {
     <div class="stat-card">
       <div class="label">${label}</div>
       <div class="value">
-        ${formatCount(value)}
+        ${escapeHtml(formatCount(value))}
         ${label === "Demo clouds" ? '<span class="metric-provider-row"><span class="provider-logo aws-logo">aws</span><span class="provider-logo gcp-logo">G</span><span class="provider-logo azure-logo">A</span></span>' : ""}
       </div>
       <div class="stat-helper">${escapeHtml(helperMap[label] || "")}</div>
@@ -757,7 +774,7 @@ function syncScenarioSurfaces(options = {}) {
 
 function renderProviderTabs() {
   providerTabs.innerHTML = state.models.map((model) => `
-    <button class="provider-tab ${model.provider === state.selectedProvider ? "active" : ""}" data-provider-tab="${model.provider}">
+    <button class="provider-tab ${model.provider === state.selectedProvider ? "active" : ""}" data-provider-tab="${escapeHtml(model.provider)}">
       ${providerLogoMarkup(model.provider)}
       ${escapeHtml(providerLabel(model.provider))}
     </button>
@@ -792,8 +809,8 @@ function renderSelectedProvider() {
   selectedProviderStatus.textContent = statusLabel(Boolean(model.setup.configured), model.setup.selectedService || "selected safe proof");
   selectedProviderStatus.className = `status-chip ${model.setup.configured ? "status-ok" : "status-warn"}`;
   selectedProviderSummary.textContent = model.setup.configured
-    ? `This cloud is ready for a safe provider-style proof that ends in a stored CloudSight row.`
-    : `Collector replay is ready now with bundled sample data.`;
+    ? `A live provider test is configured; provider calls may incur charges. Independent readback is separate from its ingestion receipt.`
+    : `Check the available collector replay tests using bundled sample data.`;
 
   const familyCount = (model.catalog.serviceFamilies || []).length;
   selectedProviderMeta.innerHTML = `
@@ -807,12 +824,12 @@ function renderSelectedProvider() {
     </div>
     <div class="meta-item">
       <div class="meta-item-label">Collector endpoint</div>
-      <a class="meta-item-value is-link" href="${escapeHtml(model.collector.collectorUrl)}" target="_blank" rel="noreferrer">${escapeHtml(shortUrl(model.collector.collectorUrl))}</a>
+      ${collectorEndpointMarkup(model.collector.collectorUrl)}
     </div>
   `;
 
   scenarioList.innerHTML = [model.liveScenario, ...model.serviceScenarios].filter(Boolean).map((scenario) => `
-    <button class="service-button ${scenario.id === state.selectedScenarioId ? "active" : ""} ${scenario.id === state.loadingScenarioId ? "is-running" : ""}" data-scenario-select="${scenario.id}">
+    <button class="service-button ${scenario.id === state.selectedScenarioId ? "active" : ""} ${scenario.id === state.loadingScenarioId ? "is-running" : ""}" data-scenario-select="${escapeHtml(scenario.id)}">
       <div class="service-title-row">
         <strong>${escapeHtml(scenario.serviceFamily)}</strong>
         <span class="pill ${scenario.id === state.loadingScenarioId ? "pill-running" : scenario.executionMode === "live-provider-call" ? "pill-ok" : ""}">
@@ -1298,7 +1315,13 @@ function renderCapturedRowsTable() {
 }
 
 function csvValue(value) {
-  return `"${String(value ?? "").replaceAll('"', '""')}"`;
+  let text = String(value ?? "");
+  // Formula-like text must remain text when a spreadsheet opens this export.
+  // Preserve genuine numeric values, including negative provider credits.
+  if (typeof value !== "number" && (/^[\s\u0000-\u001f\u007f]*[=+@＝＋＠－-]/u.test(text) || /^[\u0000-\u001f\u007f]/u.test(text))) {
+    text = "'" + text;
+  }
+  return `"${text.replaceAll('"', '""')}"`;
 }
 
 function exportVisibleCapturedRows() {
@@ -1605,7 +1628,7 @@ function renderOverviewCloudChoices() {
     <button
       class="cloud-choice ${model.provider === state.selectedProvider ? "active" : ""}"
       type="button"
-      data-overview-provider="${model.provider}"
+      data-overview-provider="${escapeHtml(model.provider)}"
     >
       ${providerLogoMarkup(model.provider)}${escapeHtml(providerLabel(model.provider))}
     </button>
@@ -1643,7 +1666,7 @@ function renderOverviewPopularTests() {
     .slice(0, 4);
 
   overviewPopularTests.innerHTML = items.map((item) => `
-    <button class="overview-test-card compact ${item.scenario.id === state.selectedScenarioId ? "active" : ""}" data-overview-scenario="${item.scenario.id}">
+    <button class="overview-test-card compact ${item.scenario.id === state.selectedScenarioId ? "active" : ""}" data-overview-scenario="${escapeHtml(item.scenario.id)}">
       <div class="overview-test-topline">
         <strong>${providerLogoMarkup(item.provider)}${escapeHtml(item.scenario.title)}</strong>
         <span class="pill ${item.scenario.executionMode === "live-provider-call" && item.configured ? "pill-ok" : ""}">
@@ -1689,8 +1712,8 @@ function renderOverviewSelectedProof() {
     <div class="check-list">
       <span>${escapeHtml(scenario.executionMode === "live-provider-call" ? `Call the ${providerLabel(scenario.provider)} API` : "Generate collector payload")}</span>
       <span>Send to collector</span>
-      <span>Store in CloudSight</span>
-      <span>Verify and show result</span>
+      <span>Inspect ingestion receipt</span>
+      <span>Match independent readback where available</span>
     </div>
     <button
       class="toolbar-button primary full-width-button"
@@ -1961,7 +1984,7 @@ async function runSelected(options = {}) {
   syncScenarioSurfaces({ resetBanner: false });
   setBanner(
     scenario.executionMode === "live-provider-call"
-      ? `Running a safe ${providerLabel(scenario.provider)} provider-style proof and forwarding the collector payload…`
+      ? `Running a configured ${providerLabel(scenario.provider)} live test and forwarding the collector payload…`
       : `Running the ${providerLabel(scenario.provider)} collector replay for ${scenario.serviceFamily}…`,
     "running"
   );
@@ -2007,14 +2030,14 @@ async function runRealtime() {
   setActivePage("live-test", { skipScroll: true });
   button.disabled = true;
   button.textContent = "Running demo set…";
-  setBanner("Running the AWS, GCP, and Azure safe collector proofs one by one.", "running");
+  setBanner("Running configured AWS, GCP, and Azure live tests one by one.", "running");
   try {
     const providers = state.models
       .filter((model) => model.setup.configured && model.liveScenario)
       .map((model) => model.provider);
     const results = [];
     for (const provider of providers) {
-      setBanner(`Running ${provider} safe proof through the collector…`, "running");
+      setBanner(`Running the configured ${provider} live test through the collector…`, "running");
       const result = await json(`/demo/live/providers/${provider}/run?verify=true`, { method: "POST" });
       const resultScenarioId = result?.scenario?.id || state.models.find((model) => model.provider === provider)?.liveScenario?.id || null;
       state.selectedProvider = provider;
