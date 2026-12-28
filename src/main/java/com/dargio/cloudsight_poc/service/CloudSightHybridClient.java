@@ -1233,7 +1233,7 @@ public class CloudSightHybridClient {
         }
         if (!CollectorEvidence.identifiable(dispatchRows(dispatch, scenario))) {
             return verificationFromDispatch(scenario, dispatch,
-                    "The ingestion receipt does not contain persistent usage row IDs; independent current-run readback is not confirmed.");
+                    "The ingestion receipt does not contain persistent usage row IDs.");
         }
         if (configured(apiKey)) {
             try {
@@ -1245,13 +1245,13 @@ public class CloudSightHybridClient {
                 return fallbackVerificationFromDispatch(
                         scenario,
                         dispatch,
-                        "Collector ingestion succeeded, but direct CloudSight readback could not confirm the row yet.",
+                        "Direct collector readback was unavailable.",
                         error.getMessage()
                 );
             }
         }
         if (token == null || token.isBlank()) {
-            return verificationFromDispatch(scenario, dispatch, "CloudSight ingestion confirmed the stored row directly from the collector response.");
+            return verificationFromDispatch(scenario, dispatch, "No workspace readback token was available.");
         }
         RestClientException lastError = null;
         for (int attempt = 1; attempt <= CLOUDSIGHT_VERIFY_ATTEMPTS; attempt++) {
@@ -1267,7 +1267,7 @@ public class CloudSightHybridClient {
                     return fallbackVerificationFromDispatch(
                             scenario,
                             dispatch,
-                            "Workspace readback was rate-limited, so this confirmation is based on the collector relay response.",
+                            "Workspace readback was unavailable after retries.",
                             error.getMessage()
                     );
                 }
@@ -1276,7 +1276,7 @@ public class CloudSightHybridClient {
         return fallbackVerificationFromDispatch(
                 scenario,
                 dispatch,
-                "Workspace readback could not confirm the row yet, so this confirmation is based on the CloudSight collector ingestion response.",
+                "Workspace readback did not match the current receipt row IDs.",
                 lastError == null ? "Verification could not confirm the latest row yet." : lastError.getMessage()
         );
     }
@@ -1323,7 +1323,7 @@ public class CloudSightHybridClient {
             return fallbackVerificationFromDispatch(
                     scenario,
                     dispatch,
-                    "CloudSight stored the collector row successfully. The usage table below is showing the stored row while full workspace readback catches up.",
+                    "Collector readback did not match the current receipt row IDs.",
                     lastError == null ? "Collector readback returned no matching rows yet." : lastError.getMessage()
             );
         }
@@ -1341,7 +1341,7 @@ public class CloudSightHybridClient {
         );
     }
 
-    private Map<String, Object> verificationFromDispatch(DemoScenario scenario, Map<String, Object> dispatch, String message) {
+    private Map<String, Object> verificationFromDispatch(DemoScenario scenario, Map<String, Object> dispatch, String reason) {
         if (!"SUCCESS".equals(CollectorEvidence.status(dispatch.get("status")))) {
             return Map.of("status", "SKIPPED", "evidence", "UNCONFIRMED",
                     "message", "Successful ingestion was not acknowledged; verification is skipped.");
@@ -1355,7 +1355,8 @@ public class CloudSightHybridClient {
         Map<String,Object> verification = new LinkedHashMap<>();
         verification.put("status", "RECEIPT_ONLY");
         verification.put("evidence", "INGESTION_RECEIPT");
-        verification.put("message", message);
+        verification.put("message", "Ingestion receipt acknowledged " + stored + " newly stored row(s); independent current-run readback is not confirmed.");
+        if (reason != null && !reason.isBlank()) verification.put("reason", reason);
         verification.put("stored", stored);
         if (!rows.isEmpty()) {
             verification.put("receiptRows", rows);
@@ -1368,10 +1369,10 @@ public class CloudSightHybridClient {
     private Map<String, Object> fallbackVerificationFromDispatch(
             DemoScenario scenario,
             Map<String, Object> dispatch,
-            String message,
+            String reason,
             String error
     ) {
-        Map<String, Object> verification = new LinkedHashMap<>(verificationFromDispatch(scenario, dispatch, message));
+        Map<String, Object> verification = new LinkedHashMap<>(verificationFromDispatch(scenario, dispatch, reason));
         verification.put("fallback", true);
         verification.put("error", error);
         return verification;

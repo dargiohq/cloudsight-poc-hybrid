@@ -106,6 +106,7 @@ class CollectorEvidenceTest {
                 "fixture-token","fixture-user-key",scenario(),receipt);
         assertEquals("RECEIPT_ONLY",verified.get("status"));
         assertEquals("INGESTION_RECEIPT",verified.get("evidence"));
+        assertReceiptOnlyMessage(verified);
         assertFalse(verified.containsKey("matchedLogs"));
         Map<String,Object> detail=CollectorEvidence.receiptRows(receipt).get(0);
         assertFalse(detail.containsKey("id")); assertFalse(detail.containsKey("inputUnits"));
@@ -129,6 +130,37 @@ class CollectorEvidenceTest {
         assertEquals("SKIPPED",fail.get("status"));assertFalse(fail.containsKey("matchedLogs"));
         transport.verify();
     }
+
+    private void assertReceiptOnlyMessage(Map<String,Object> evidence) {
+        assertEquals("RECEIPT_ONLY", evidence.get("status"));
+        assertEquals("INGESTION_RECEIPT", evidence.get("evidence"));
+        assertEquals("Ingestion receipt acknowledged 1 newly stored row(s); independent current-run readback is not confirmed.", evidence.get("message"));
+        assertFalse(evidence.containsKey("matchedLogs"));
+    }
+
+    @Test void mismatchedCollectorReadbackRemainsReceiptOnlyWithQualifiedMessage() throws Exception {
+        ReflectionTestUtils.setField(client,"writeBaseUrl", URL);
+        var withId=new LinkedHashMap<>(ROW);withId.put("id",JOB);
+        var stale=new LinkedHashMap<>(withId);stale.put("id","00000000-0000-0000-0000-000000000002");
+        String readback=new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(Map.of("status","SUCCESS","rows",List.of(stale)));
+        transport.expect(org.springframework.test.web.client.ExpectedCount.times(8),
+                requestTo(URL+"/api/collector/readback?service=AZURE&inputEndpoint=functions-execution&sourceReference=functions-summary&collector=&limit=5"))
+                .andExpect(method(HttpMethod.GET)).andRespond(withSuccess(readback,MediaType.APPLICATION_JSON));
+        Map<String,Object> evidence=ReflectionTestUtils.invokeMethod(client,"verifyScenarioViaCollectorReadback","fixture-user-key",scenario(),dispatch(result(1,List.of(withId))));
+        assertReceiptOnlyMessage(evidence);
+        assertEquals("Collector readback did not match the current receipt row IDs.",evidence.get("reason"));
+        assertEquals(List.of(withId),evidence.get("receiptRows"));
+        transport.verify();
+    }
+
+    @Test void positiveIdentifiableReceiptWithoutReadbackTokenRemainsReceiptOnly() throws Exception {
+        var withId=new LinkedHashMap<>(ROW);withId.put("id",JOB);
+        Map<String,Object> evidence=ReflectionTestUtils.invokeMethod(client,"verifyScenarioAfterDispatch",null,"",scenario(),dispatch(result(1,List.of(withId))));
+        assertReceiptOnlyMessage(evidence);
+        assertEquals("No workspace readback token was available.",evidence.get("reason"));
+        transport.verify();
+    }
+
     @Test void workspaceRowsRequireRealPageShapeAndRejectErrorPayload() {
         assertTrue(CollectorEvidence.workspaceRows(null).isEmpty());
         assertTrue(CollectorEvidence.workspaceRows(Map.of()).isEmpty());
