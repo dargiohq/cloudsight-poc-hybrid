@@ -231,11 +231,13 @@ function escapeHtml(value) {
 }
 
 function formatCount(value) {
-  const number = Number(value ?? 0);
+  if (value == null || value === "") return "-";
+  const number = Number(value);
   return Number.isFinite(number) ? number.toLocaleString() : String(value ?? "-");
 }
 
 function formatMoney(value) {
+  if (value == null || value === "") return "-";
   const numeric = Number(value);
   if (!Number.isFinite(numeric)) {
     return String(value ?? "-");
@@ -265,7 +267,7 @@ function statusClass(status) {
   if (/SUCCESS|READY|LIVE|STORED|CONNECTED/i.test(status || "")) {
     return "pill-ok";
   }
-  if (/WARN|PENDING|DEFERRED|SKIPPED|RATE/i.test(status || "")) {
+  if (/WARN|PENDING|DEFERRED|SKIPPED|RATE|RECEIPT_ONLY|NO_NEW_ROWS|PARTIAL|UNCONFIRMED/i.test(status || "")) {
     return "pill-warn";
   }
   if (/ERROR|FAIL/i.test(status || "")) {
@@ -326,12 +328,12 @@ function selectScenarioById(scenarioId) {
 
 function summaryCards() {
   const modeledTests = state.models.reduce((sum, model) => sum + model.allScenarios.length, 0);
-  const healthyCollectors = state.models.filter((model) => model.collectorUrl).length;
+  const configuredCollectors = state.models.filter((model) => model.collectorUrl).length;
   const liveReadyClouds = state.models.filter((model) => model.setup.configured).length;
   return [
     ["Demo clouds", state.models.length, state.models.map((model) => providerCode(model.provider)).join(", ")],
     ["Demo tests", modeledTests, "ready to run"],
-    ["Healthy collectors", healthyCollectors, "live and ready"],
+    ["Collector endpoints", configuredCollectors, "configured, not health proof"],
     ["Live-ready clouds", liveReadyClouds, "ready for proof"]
   ];
 }
@@ -369,11 +371,11 @@ function renderSelectedProviderCard() {
   }
 
   selectedProviderTitle.textContent = providerCode(model.provider);
-  selectedProviderStatus.textContent = model.setup.configured ? `Live ready: ${model.setup.selectedService}` : "Collector-ready";
+  selectedProviderStatus.textContent = model.setup.configured ? `Live configuration: ${model.setup.selectedService}` : "Replay configured";
   selectedProviderStatus.className = `status-chip ${model.setup.configured ? "status-ok" : "status-warn"}`;
   selectedProviderSummary.textContent = model.setup.configured
-    ? "This cloud is ready for a real provider proof that ends in a stored CloudSight row."
-    : "Collector replay is ready now. Add live credentials later if you want a real provider call.";
+    ? "Live provider configuration is present. Ingestion and readback still require confirmation."
+    : "Synthetic replay is configured. No actual provider operation or verified storage is implied.";
 
   selectedProviderMeta.innerHTML = `
     <div class="provider-meta-item">
@@ -414,44 +416,93 @@ function renderScenarioList() {
   }).join("");
 }
 
+// A transport/job status alone is never evidence of newly stored usage.
+function confirmedStored(result) {
+  const dispatch = result?.dispatch;
+  return dispatch?.status === "SUCCESS" ? acknowledgedStored(dispatch.result) : null;
+}
+
+function acknowledgedStored(dispatchResult) {
+  const response = dispatchResult?.response;
+  if (dispatchResult?.status !== "SUCCESS" || dispatchResult.state != null || dispatchResult.jobId != null ||
+      response?.status !== "SUCCESS" ||
+      !Number.isSafeInteger(response.stored) || response.stored < 0 ||
+      (response.results != null && (!Array.isArray(response.results) ||
+        response.results.length !== response.stored ||
+        response.results.some(row => !row || typeof row !== "object" || Array.isArray(row))))) {
+    return null;
+  }
+  return response.stored;
+}
+
+function independentlyVerified(result) {
+  const count = confirmedStored(result);
+  const receipt = result?.dispatch?.result?.response?.results;
+  const matched = result?.verification?.matchedLogs;
+  if (!(count > 0) || result?.verification?.status !== "SUCCESS" ||
+      result?.verification?.evidence !== "INDEPENDENT_READBACK" ||
+      !Array.isArray(receipt) || !Array.isArray(matched) ||
+      receipt.length !== count || matched.length !== count) return false;
+  const ids = rows => rows.map(row => typeof row?.id === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.id) ? row.id.toLowerCase() : null);
+  const expected = ids(receipt), actual = ids(matched);
+  return !expected.includes(null) && !actual.includes(null) && new Set(expected).size === count &&
+    new Set(actual).size === count && expected.every(id => actual.includes(id));
+}
+
+function evidenceMessage(result) {
+  if (Array.isArray(result?.results)) {
+    const total = result.results.length;
+    const acknowledged = result.results.filter(item => item.liveCall === "SUCCESS" && item.dispatch === "SUCCESS" && item.stored > 0).length;
+    const verified = result.results.filter(item => item.independentlyVerified).length;
+    return total ? `Selected provider proofs: ${acknowledged}/${total} acknowledged new rows; ${verified}/${total} independently verified.`
+      : "No configured live providers to run; no storage or verification occurred.";
+  }
+  const stored = confirmedStored(result);
+  const status = result?.dispatch?.status || result?.status || "UNKNOWN";
+  if (independentlyVerified(result)) return "Independent CloudSight readback matched the exact receipt row IDs.";
+  if (stored > 0) return `Ingestion receipt acknowledged ${stored} newly stored row(s). Independent current-run readback is not confirmed.`;
+  if (stored === 0) return "Ingestion acknowledged no newly stored rows; no new row has been verified.";
+  if (["PENDING", "ACCEPTED", "RUNNING"].includes(status)) return "Collector job is queued or pending. Storage and readback are unconfirmed.";
+  if (status === "RATE_LIMITED") return "Collector dispatch was rate-limited. Storage and readback are unconfirmed.";
+  if (status === "DRY_RUN") return "Dry run only; no stored row was acknowledged.";
+  return "No successful ingestion receipt or independent current-run readback was confirmed.";
+}
+
+function runOutcome(result) {
+  const stored = confirmedStored(result);
+  const status = result?.dispatch?.status || result?.status || "UNKNOWN";
+  if (independentlyVerified(result)) return {tone:"success", text:"Independent readback confirmed the current run."};
+  if (stored !== null) return {tone:"warn", text:evidenceMessage(result)};
+  if (["PENDING", "ACCEPTED", "RUNNING", "RATE_LIMITED", "DRY_RUN", "SKIPPED"].includes(status)) {
+    return {tone:"warn", text:evidenceMessage(result)};
+  }
+  return {tone:"error", text:evidenceMessage(result)};
+}
+
 function buildFlowItems(scenario, result) {
   const isLive = scenario?.executionMode === "live-provider-call";
   const provider = scenario?.provider || "Cloud";
   const liveCall = result?.liveCall;
-  const dispatch = result?.dispatch;
-  const verification = result?.verification;
-  const latestRow = selectLatestRunRow(result, scenario);
-
+  const stored = confirmedStored(result);
+  const status = result?.dispatch?.status || result?.status;
   const items = [
-    {
-      title: "Trigger",
-      body: isLive
-        ? `${providerCode(provider)} made a real provider call for ${scenario.serviceFamily}.`
-        : `${providerCode(provider)} generated a safe provider-native collector payload for ${scenario.serviceFamily}.`
-    },
-    {
-      title: "Collector",
-      body: dispatch?.status === "SUCCESS"
-        ? `The ${providerCode(provider)} collector received the signal and normalized it for CloudSight.`
-        : `The ${providerCode(provider)} collector will receive the signal and normalize it for CloudSight.`
-    },
-    {
-      title: "CloudSight ingestion",
-      body: dispatch?.status === "SUCCESS"
-        ? `CloudSight accepted the normalized payload and stored the matching usage row.`
-        : `CloudSight will store the matching usage row once the collector dispatch completes.`
-    },
-    {
-      title: "Verify",
-      body: verification?.status === "SUCCESS"
-        ? "CloudSight confirmation found the stored row for the current run."
-        : latestRow
-          ? "This page is showing the stored row returned by the collector while product readback catches up."
-          : "The verification step confirms the stored row and current-run audit trail."
-    }
+    {title:"Trigger", body:isLive
+      ? liveCall?.status === "SUCCESS"
+        ? `${providerCode(provider)} provider call succeeded. It is not billing verification.`
+        : "A real provider call is planned or unconfirmed."
+      : "Synthetic provider-shaped replay (not an actual provider operation)."},
+    {title:"Collector", body:result
+      ? stored !== null ? "Collector returned an explicit CloudSight ingestion acknowledgement."
+        : `Collector outcome: ${status || "UNKNOWN"}. No successful ingestion receipt confirmed.`
+      : "Collector will receive the signal after the test starts."},
+    {title:"CloudSight ingestion", body:result
+      ? stored !== null ? `Ingestion acknowledged ${stored} newly stored row(s).`
+        : "No newly stored rows have been acknowledged."
+      : "Waiting for an explicit ingestion acknowledgement."},
+    {title:"Verify", body:result ? evidenceMessage(result) : "Independent verification requires exact receipt row IDs and matching readback."}
   ];
-
-  if (liveCall?.resource) {
+  if (liveCall?.status === "SUCCESS" && liveCall.resource) {
     items[0].body += ` Resource proof: ${Object.entries(liveCall.resource).map(([key, value]) => `${key}=${value}`).join(", ")}.`;
   }
   return items;
@@ -463,6 +514,7 @@ function renderFlowExplanation(result = null) {
     flowSteps.innerHTML = "";
     return;
   }
+  if (result?.scenario?.id && result.scenario.id !== scenario.id) result = null;
   flowSteps.innerHTML = buildFlowItems(scenario, result).map((item) => `
     <li>
       <strong>${escapeHtml(item.title)}</strong>
@@ -529,8 +581,8 @@ function renderOverviewPopularTests() {
 }
 
 function normalizeUsageRow(row, fallback = {}) {
-  const primaryUnits = Number(row.inputUnits ?? row.primaryUnits ?? 0);
-  const secondaryUnits = Number(row.outputUnits ?? row.secondaryUnits ?? 0);
+  const primaryUnits = row.inputUnits ?? row.primaryUnits ?? null;
+  const secondaryUnits = row.outputUnits ?? row.secondaryUnits ?? null;
   const sourceParts = [
     row.sourceReference,
     row.bucket,
@@ -541,7 +593,7 @@ function normalizeUsageRow(row, fallback = {}) {
     row.deploymentEnvironment
   ].filter(Boolean);
   return {
-    key: [
+    key: row.id ? `id:${row.id}` : [
       row.timestamp || row.createdAt || row.recordedAt || "",
       row.provider || row.service || fallback.provider || "",
       row.inputEndpoint || row.primaryEndpoint || fallback.primaryEndpoint || "",
@@ -557,7 +609,7 @@ function normalizeUsageRow(row, fallback = {}) {
     outputUnits: secondaryUnits,
     cost: row.calculatedCost ?? row.estimatedCost ?? row.totalCost ?? "-",
     source: sourceParts[0] || row.regionCode || row.sourceType || "-",
-    status: row.status || "Stored",
+    status: row.evidence === "INGESTION_RECEIPT" ? "Receipt detail" : row.status || "Usage record",
     raw: row
   };
 }
@@ -578,10 +630,11 @@ function inferProvider(service, endpoint) {
 
 function rowsFromDispatch(result, scenario) {
   const rows = result?.dispatch?.result?.response?.results;
-  if (!Array.isArray(rows)) {
+  if (!(confirmedStored(result) > 0) || !Array.isArray(rows)) {
     return [];
   }
-  return rows.map((row) => normalizeUsageRow(row, {
+  if (!rows.every(row => row?.service && row?.timestamp && row?.inputEndpoint && row?.outputEndpoint)) return [];
+  return rows.map((row) => normalizeUsageRow({...row,evidence:"INGESTION_RECEIPT"}, {
     provider: scenario?.provider,
     service: scenario?.serviceFamily,
     primaryEndpoint: scenario?.primaryEndpoint,
@@ -591,7 +644,7 @@ function rowsFromDispatch(result, scenario) {
 
 function rowsFromVerification(result, scenario) {
   const matched = result?.verification?.matchedLogs;
-  if (Array.isArray(matched) && matched.length) {
+  if (independentlyVerified(result) && Array.isArray(matched) && matched.length) {
     return matched.map((row) => normalizeUsageRow(row, {
       provider: scenario?.provider,
       service: scenario?.serviceFamily,
@@ -604,7 +657,7 @@ function rowsFromVerification(result, scenario) {
 
 function currentRunRows() {
   const scenario = getSelectedScenario();
-  if (!state.lastRun || !scenario) {
+  if (!state.lastRun || !scenario || state.lastRun.scenario?.id !== scenario.id) {
     return [];
   }
   const verificationRows = rowsFromVerification(state.lastRun, scenario);
@@ -612,6 +665,7 @@ function currentRunRows() {
 }
 
 function selectLatestRunRow(result = state.lastRun, scenario = getSelectedScenario()) {
+  if (result?.scenario?.id && scenario?.id && result.scenario.id !== scenario.id) return null;
   const verificationRows = rowsFromVerification(result, scenario);
   if (verificationRows.length) {
     return verificationRows[0];
@@ -621,7 +675,7 @@ function selectLatestRunRow(result = state.lastRun, scenario = getSelectedScenar
 }
 
 function highlightKeys() {
-  return new Set(currentRunRows().map((row) => row.key));
+  return new Set(independentlyVerified(state.lastRun) ? currentRunRows().filter(row => row.raw?.id).map(row => row.key) : []);
 }
 
 function renderLatestRowCard() {
@@ -638,7 +692,7 @@ function renderLatestRowCard() {
     return;
   }
 
-  latestRowState.textContent = "Showing the latest stored row for the selected proof.";
+  latestRowState.textContent = independentlyVerified(state.lastRun) ? "Showing a row matched by independent current-run readback." : "Showing acknowledged receipt details; independent current-run readback is not confirmed.";
   latestRowDetail.innerHTML = [
     ["Time", latest.timestamp],
     ["Cloud", providerCode(latest.provider)],
@@ -664,6 +718,7 @@ function renderResultSummary(result) {
     return;
   }
 
+  if (result?.scenario?.id && result.scenario.id !== scenario.id) result = null;
   if (!result) {
     resultSummary.innerHTML = `
       <span class="pill">${escapeHtml(providerCode(scenario.provider))}</span>
@@ -679,10 +734,15 @@ function renderResultSummary(result) {
     return;
   }
 
-  const dispatchStatus = result.dispatch?.status || result.status || "UNKNOWN";
-  const verificationStatus = result.verification?.status || "SKIPPED";
+  const storedCount = confirmedStored(result);
+  const rawDispatchStatus = result.dispatch?.status || result.status || "UNKNOWN";
+  const dispatchStatus = rawDispatchStatus === "SUCCESS" && storedCount === null && !Array.isArray(result.results)
+    ? "UNCONFIRMED" : rawDispatchStatus;
+  const verificationStatus = Array.isArray(result.results)
+    ? result.verification?.status || "SKIPPED"
+    : independentlyVerified(result) ? "SUCCESS"
+      : storedCount > 0 ? "RECEIPT_ONLY" : storedCount === 0 ? "NO_NEW_ROWS" : "UNCONFIRMED";
   const liveStatus = result.liveCall?.status || "SKIPPED";
-  const storedCount = result.dispatch?.result?.response?.stored || 0;
   const summaryChips = [
     providerCode(scenario.provider),
     scenario.serviceFamily,
@@ -692,7 +752,7 @@ function renderResultSummary(result) {
   if (result.liveCall?.status) {
     summaryChips.push(`live:${liveStatus}`);
   }
-  if (storedCount) {
+  if (storedCount !== null) {
     summaryChips.push(`stored:${storedCount}`);
   }
 
@@ -700,25 +760,11 @@ function renderResultSummary(result) {
     <span class="pill ${index >= 2 ? statusClass(chip) : ""}">${escapeHtml(chip)}</span>
   `).join("");
 
-  let message = "The run completed.";
-  if (dispatchStatus === "SUCCESS" && verificationStatus === "SUCCESS") {
-    message = "The run completed successfully.";
-  } else if (liveStatus === "SUCCESS" && dispatchStatus === "SUCCESS") {
-    message = "The provider call and collector dispatch succeeded.";
-  } else if (dispatchStatus === "RATE_LIMITED") {
-    message = "The provider call worked, but CloudSight throttled the collector dispatch.";
-  } else if (dispatchStatus === "ERROR") {
-    message = "The provider call finished, but the collector could not store the row in CloudSight.";
-  }
-
-  const verificationSource = result.verification?.fallback
-    ? "Confirmation is using collector-backed row evidence while workspace readback catches up."
-    : "Product verification matched the latest stored row.";
-
+  const message = evidenceMessage(result);
   resultNarrative.innerHTML = `
     <div class="narrative-card">
       <strong>${escapeHtml(message)}</strong>
-      <p>Live call: ${escapeHtml(liveStatus)}. Collector: ${escapeHtml(dispatchStatus)}. Verification: ${escapeHtml(verificationStatus)}. ${escapeHtml(verificationSource)}</p>
+      <p>Live call: ${escapeHtml(liveStatus)}. Collector: ${escapeHtml(dispatchStatus)}. Verification: ${escapeHtml(verificationStatus)}.</p>
     </div>
   `;
 }
@@ -746,7 +792,7 @@ function renderLiveAuditTimeline() {
 
   liveAuditTimeline.innerHTML = events.slice(0, 6).map((event) => `
     <div class="timeline-item">
-      <div class="timeline-icon">${event.responseStatus >= 400 ? "!" : "o"}</div>
+      <div class="timeline-icon">${auditIcon(event)}</div>
       <div class="timeline-time">${escapeHtml(shortTime(event.recordedAt))}</div>
       <div class="timeline-stage">${escapeHtml(auditStage(event))}</div>
       <div class="timeline-copy">${escapeHtml(auditMessage(event))}</div>
@@ -765,42 +811,48 @@ function shortTime(value) {
   return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+function auditIcon(event) {
+  const http = Number(event.responseStatus);
+  const body = event.responseBody && typeof event.responseBody === "object" ? event.responseBody : {};
+  if (http === 202 || ["ACCEPTED","RUNNING","PENDING"].includes(body.state || body.status)) return "…";
+  if (!(http >= 200 && http < 300) || ["ERROR","RATE_LIMITED"].includes(body.status) ||
+      ["ERROR","RATE_LIMITED"].includes(body.result?.status)) return "!";
+  return "o"; // HTTP exchange completed, not a verified usage row
+}
+
 function auditStage(event) {
-  if ((event.integrationOption || "").includes("collector")) {
-    return "Collector";
-  }
-  if ((event.url || "").includes("/auth/login")) {
-    return "Workspace auth";
-  }
-  if ((event.url || "").includes("/api/collector/events")) {
-    return "Stored";
-  }
-  if ((event.url || "").includes("/api/collector/readback")) {
-    return "Verified";
-  }
-  if ((event.url || "").includes("googleapis.com") || (event.url || "").includes("amazonaws.com") || (event.url || "").includes("blob.core.windows.net")) {
-    return "Provider call";
-  }
-  if ((event.url || "").includes("/api/usage")) {
-    return "Usage";
-  }
+  const url = event.url || "";
+  if (url.includes("/api/collector/readback")) return "Readback query";
+  if (url.includes("/api/collector/events")) return "Ingestion request";
+  if (url.includes("/auth/login")) return "Workspace auth";
+  if ((event.integrationOption || "").includes("collector")) return "Collector";
+  if (url.includes("googleapis.com") || url.includes("amazonaws.com") || url.includes("blob.core.windows.net") || url.includes("api.openai.com")) return "Provider call";
+  if (url.includes("/api/usage")) return "Usage";
   return "API call";
 }
 
 function auditMessage(event) {
   const stage = auditStage(event);
-  if (stage === "Provider call") {
-    return `Called ${shortUrl(event.url || "")} successfully.`;
-  }
+  const body = event.responseBody && typeof event.responseBody === "object" ? event.responseBody : {};
+  const http = Number(event.responseStatus);
   if (stage === "Collector") {
-    return `Signal was received and normalized by ${event.provider || "the"} collector.`;
+    if (http === 202 || ["ACCEPTED","RUNNING","PENDING"].includes(body.state || body.status))
+      return "Collector job queued or pending; storage is unconfirmed.";
+    if (!(http >= 200 && http < 300)) return "Collector request failed or was not confirmed.";
+    const isJob = body.jobId != null || body.state != null;
+    const result = isJob ? body.state === "COMPLETED" && body.status === body.result?.status
+      ? body.result : {} : body;
+    const stored = acknowledgedStored(result);
+    if (stored !== null) return `Ingestion receipt acknowledged ${stored} newly stored row(s); independent readback is separate.`;
+    return body.status === "RATE_LIMITED" || result?.status === "RATE_LIMITED"
+      ? "Collector dispatch was rate-limited; storage is unconfirmed."
+      : "Collector response did not confirm ingestion.";
   }
-  if (stage === "Stored") {
-    return "Row was stored in CloudSight.";
-  }
-  if (stage === "Verified") {
-    return "Verification query confirmed the stored row.";
-  }
+  if (stage === "Readback query") return "Readback query response; independent verification requires an exact row ID match.";
+  if (stage === "Ingestion request") return "Ingestion request response; inspect its explicit acknowledgement.";
+  if (stage === "Provider call") return http >= 200 && http < 300
+    ? `Provider HTTP request succeeded: ${shortUrl(event.url || "")}. This does not verify ingestion or billing.`
+    : "Provider HTTP request failed or was not confirmed.";
   return shortUrl(event.url || "");
 }
 
@@ -821,7 +873,7 @@ function renderCapturedRowsPage() {
     return;
   }
 
-  capturedRowsMeta.textContent = `Showing ${rows.length} row${rows.length === 1 ? "" : "s"} from ${sourceLabel}. Rows from the current run are highlighted.`;
+  capturedRowsMeta.textContent = `Showing ${rows.length} row${rows.length === 1 ? "" : "s"} from ${sourceLabel}. Only exact independently verified current-run row IDs are highlighted.`;
   capturedRowsTableBody.innerHTML = rows.map((row) => `
     <tr class="${highlight.has(row.key) ? "row-highlight" : ""}">
       <td>${escapeHtml(row.timestamp)}</td>
@@ -1093,15 +1145,15 @@ async function loadCapturedRows() {
       : [];
     const fallbackRows = currentRunRows();
 
-    state.capturedRowsSource = payload.source || "LIVE";
+    state.capturedRowsSource = payload.source || "UNAVAILABLE";
     state.capturedRowsMessage = payload.message || "";
     state.capturedRows = apiRows.length
       ? apiRows
       : fallbackRows;
 
     if (!apiRows.length && fallbackRows.length) {
-      state.capturedRowsSource = payload.source === "LIVE" ? "LIVE" : "PREVIEW";
-      state.capturedRowsMessage = payload.message || "Showing the latest collector-confirmed rows from the current run while CloudSight readback catches up.";
+      state.capturedRowsSource = "PREVIEW";
+      state.capturedRowsMessage = payload.message || "Showing current-run receipt details, not independent live readback.";
     }
   } catch (error) {
     state.capturedRowsSource = "UNAVAILABLE";
@@ -1130,6 +1182,7 @@ async function runSelectedScenarioFlow() {
   }
 
   state.loadingScenarioId = scenario.id;
+  state.lastRun = null;
   activateView("live-test");
   renderSelectedScenarioCard();
   renderScenarioList();
@@ -1148,15 +1201,8 @@ async function runSelectedScenarioFlow() {
       : await json(`/demo/scenarios/${scenario.id}/run?verify=true`, { method: "POST" }, 120000);
 
     state.lastRun = result;
-    const dispatchStatus = result.dispatch?.status || result.status || "UNKNOWN";
-    setBanner(
-      dispatchStatus === "SUCCESS"
-        ? `${scenario.serviceFamily} completed successfully.`
-        : dispatchStatus === "RATE_LIMITED"
-          ? `${scenario.serviceFamily} ran, but CloudSight throttled the collector dispatch.`
-          : `${scenario.serviceFamily} completed with an error. Review the CloudSight output panel for details.`,
-      dispatchStatus === "SUCCESS" ? "success" : dispatchStatus === "RATE_LIMITED" ? "warn" : "error"
-    );
+    const outcome = runOutcome(result);
+    setBanner(`${scenario.serviceFamily}: ${outcome.text}`, outcome.tone);
 
     await Promise.all([loadAudit(), loadCapturedRows()]);
   } catch (error) {
@@ -1191,26 +1237,27 @@ async function runDemoSet() {
         provider,
         liveCall: result.liveCall?.status || "UNKNOWN",
         dispatch: result.dispatch?.status || result.status || "UNKNOWN",
-        stored: result.dispatch?.result?.response?.stored || 0,
-        verification: result.verification?.status || "UNKNOWN"
+        stored: confirmedStored(result),
+        verification: result.verification?.status || "UNKNOWN",
+        independentlyVerified: independentlyVerified(result)
       });
       state.lastRun = result;
     }
 
-    const success = results.every((item) => item.liveCall === "SUCCESS" && item.dispatch === "SUCCESS" && item.stored >= 1);
+    const allAcknowledged = results.length > 0 && results.every(item =>
+      item.liveCall === "SUCCESS" && item.dispatch === "SUCCESS" && item.stored > 0);
+    const allVerified = allAcknowledged && results.every(item => item.independentlyVerified);
     state.lastRun = {
-      status: success ? "SUCCESS" : "PARTIAL",
-      dispatch: { status: success ? "SUCCESS" : "PARTIAL" },
-      verification: { status: success ? "SUCCESS" : "WARN" },
-      liveCall: { status: success ? "SUCCESS" : "PARTIAL" },
+      status: allAcknowledged ? "SUCCESS" : results.length ? "PARTIAL" : "SKIPPED",
+      verification: {status: allVerified ? "SUCCESS" : allAcknowledged ? "RECEIPT_ONLY" : "SKIPPED"},
       results
     };
-
     setBanner(
-      success
-        ? "AWS, GCP, and Azure all stored rows in CloudSight successfully."
-        : "The demo set finished, but one or more providers need another retry.",
-      success ? "success" : "warn"
+      results.length === 0 ? "No configured live providers to run; no storage or verification occurred."
+        : allVerified ? "All selected provider proofs were independently verified."
+        : allAcknowledged ? "All selected provider proofs received storage acknowledgements; independent readback is not confirmed for every run."
+        : "The selected demo set did not confirm newly stored rows for every run.",
+      allVerified ? "success" : "warn"
     );
 
     await Promise.all([loadAudit(), loadCapturedRows()]);
