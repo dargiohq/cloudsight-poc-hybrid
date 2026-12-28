@@ -383,7 +383,7 @@ public class CloudSightHybridClient {
             dispatch = ensureCollectorRelayCapture(scenario, dispatch);
             String readbackApiKey = configured(workspaceApiKey) ? workspaceApiKey : "";
             Session session = null;
-            if (verify && "SUCCESS".equals(String.valueOf(dispatch.get("status"))) && !configured(readbackApiKey)) {
+            if (verify && CollectorEvidence.identifiable(CollectorEvidence.receiptRows(dispatch)) && !configured(readbackApiKey)) {
                 session = safeLogin();
                 if (session != null) {
                     readbackApiKey = session.apiKey();
@@ -432,7 +432,7 @@ public class CloudSightHybridClient {
                 dispatch = ensureCollectorRelayCapture(scenario, dispatch);
                 String readbackApiKey = configured(workspaceApiKey) ? workspaceApiKey : "";
                 Session session = null;
-                if (verify && "SUCCESS".equals(String.valueOf(dispatch.get("status"))) && !configured(readbackApiKey)) {
+                if (verify && CollectorEvidence.identifiable(CollectorEvidence.receiptRows(dispatch)) && !configured(readbackApiKey)) {
                     session = safeLogin();
                     if (session != null) {
                         readbackApiKey = session.apiKey();
@@ -582,12 +582,15 @@ public class CloudSightHybridClient {
 
         try {
             Map<String, Object> logs = getJson(url.toString(), session.token());
+            var readback = CollectorEvidence.workspaceRows(logs);
+            if (readback.isEmpty()) return Map.of("status", "ERROR", "message", "CloudSight returned unqualified usage readback.", "page", safePage, "size", safeSize, "count", 0, "rows", List.of());
             List<Map<String, Object>> rows = usageRowsFromLogs(logs);
             return Map.of(
                     "status", "SUCCESS",
                     "page", safePage,
                     "size", safeSize,
                     "count", rows.size(),
+                    "source", "LIVE_WORKSPACE_READBACK",
                     "total", logs.getOrDefault("totalElements", rows.size()),
                     "rows", rows
             );
@@ -759,9 +762,8 @@ public class CloudSightHybridClient {
                         "attempt", attempt
                 ), response.getStatusCode().value(), response.getBody());
                 Map<String, Object> payload = response.getBody() == null ? Map.of() : response.getBody();
-                String payloadStatus = String.valueOf(payload.getOrDefault("status", "SUCCESS"));
-                String payloadState = String.valueOf(payload.getOrDefault("state", payloadStatus));
-                if ("ACCEPTED".equalsIgnoreCase(payloadStatus) || "RUNNING".equalsIgnoreCase(payloadState)) {
+                String payloadStatus = CollectorEvidence.dispatchStatus(payload);
+                if (CollectorEvidence.pending(response.getStatusCode().value(), payload)) {
                     return awaitCollectorCompletion(provider, url, body, payload, attempt);
                 }
                 if (!"SUCCESS".equalsIgnoreCase(payloadStatus)) {
@@ -774,7 +776,7 @@ public class CloudSightHybridClient {
                             "status", payloadStatus.toUpperCase(Locale.ROOT),
                             "collectorUrl", url,
                             "attempts", payload.getOrDefault("attempts", attempt),
-                            "error", payload.getOrDefault("error", "Collector returned a non-success status"),
+                            "error", String.valueOf(payload.getOrDefault("error", "Collector did not confirm a successful ingestion receipt")),
                             "result", payload
                     );
                 }
@@ -826,10 +828,10 @@ public class CloudSightHybridClient {
         if (pollUrl.isBlank()) {
             return Map.of(
                     "provider", provider,
-                    "status", "ERROR",
+                    "status", "PENDING",
                     "collectorUrl", collectorUrl,
                     "attempts", postAttempt,
-                    "error", "Collector accepted the job but did not return a poll URL",
+                    "error", "Collector accepted the job but did not return a poll URL; storage is unconfirmed",
                     "result", acceptedPayload
             );
         }
@@ -847,15 +849,12 @@ public class CloudSightHybridClient {
                 ), response.getStatusCode().value(), response.getBody());
 
                 Map<String, Object> payload = response.getBody() == null ? Map.of() : response.getBody();
-                String state = String.valueOf(payload.getOrDefault("state", payload.getOrDefault("status", "UNKNOWN")));
-                if ("ACCEPTED".equalsIgnoreCase(state) || "RUNNING".equalsIgnoreCase(state)) {
+                if (CollectorEvidence.pending(response.getStatusCode().value(), payload)) {
                     continue;
                 }
 
                 Map<String, Object> finalResult = safeMap(payload.get("result"));
-                String finalStatus = finalResult.isEmpty()
-                        ? String.valueOf(payload.getOrDefault("status", "UNKNOWN"))
-                        : String.valueOf(finalResult.getOrDefault("status", payload.getOrDefault("status", "UNKNOWN")));
+                String finalStatus = CollectorEvidence.terminalStatus(jobId, payload);
                 String error = String.valueOf(payload.getOrDefault("error", finalResult.getOrDefault("error", "")));
 
                 return Map.of(
@@ -943,17 +942,27 @@ public class CloudSightHybridClient {
     }
 
     private String collectorPollUrl(String collectorUrl, Map<String, Object> payload) {
-        Object direct = payload.get("pollUrl");
-        if (direct != null && !String.valueOf(direct).isBlank()) {
-            return String.valueOf(direct);
-        }
-        Object relative = payload.get("pollPath");
-        if (relative == null || String.valueOf(relative).isBlank()) {
+        if (!(payload.get("jobId") instanceof String jobId)) return "";
+        try {
+            if (!UUID.fromString(jobId).toString().equalsIgnoreCase(jobId)) return "";
+            URI base = URI.create(collectorUrl.replaceAll("/$", "") + "/");
+            String expected = "/status/" + jobId;
+            // The current relay advertises a relative poll path and an absolute URL.
+            // Resolve the known job path against our configured collector, not an
+            // unconfirmed destination or a different job ID from a response body.
+            Object relative = payload.get("pollPath");
+            if (relative != null) {
+                return expected.equals(relative) ? base.resolve(expected).toString() : "";
+            }
+            Object direct = payload.get("pollUrl");
+            if (!(direct instanceof String text)) return "";
+            URI uri = URI.create(text);
+            return expected.equals(uri.getPath()) && Objects.equals(base.getScheme(), uri.getScheme())
+                    && Objects.equals(base.getAuthority(), uri.getAuthority())
+                    && uri.getQuery() == null && uri.getFragment() == null ? uri.toString() : "";
+        } catch (IllegalArgumentException invalid) {
             return "";
         }
-        return URI.create(collectorUrl.replaceAll("/$", "") + "/")
-                .resolve(String.valueOf(relative).replaceFirst("^/", ""))
-                .toString();
     }
 
     @SuppressWarnings("unchecked")
@@ -1192,7 +1201,7 @@ public class CloudSightHybridClient {
         return view;
     }
 
-    private Map<String, Object> verifyScenario(String token, DemoScenario scenario) {
+    private Map<String, Object> verifyScenario(String token, DemoScenario scenario, Map<String,Object> dispatch) {
         Map<String, Object> logs = getJson(
                 baseUrl + "/api/usage/logs?page=0&size=5&sort=timestamp,desc&search=" + scenario.primaryEndpoint(),
                 token
@@ -1201,17 +1210,14 @@ public class CloudSightHybridClient {
                 baseUrl + "/api/usage/summary?days=30&search=" + scenario.primaryEndpoint(),
                 token
         );
-        Object latest = null;
-        Object content = logs.get("content");
-        List<?> matchedLogs = List.of();
-        if (content instanceof List<?> list && !list.isEmpty()) {
-            latest = list.get(0);
-            matchedLogs = list;
-        }
+        List<Map<String,Object>> matchedLogs = CollectorEvidence.exactReadback(
+                dispatchRows(dispatch, scenario), CollectorEvidence.workspaceRows(logs).orElse(List.of()));
+        Object latest = matchedLogs.isEmpty() ? null : matchedLogs.get(0);
         cacheReadbackSnapshot(summary);
         return Map.of(
                 "status", latest == null ? "NOT_FOUND" : "SUCCESS",
                 "search", scenario.primaryEndpoint(),
+                "evidence", latest == null ? "UNCONFIRMED" : "INDEPENDENT_READBACK",
                 "summary", summary,
                 "matchedLogs", matchedLogs,
                 "latestLog", latest == null ? Map.of() : latest
@@ -1224,6 +1230,10 @@ public class CloudSightHybridClient {
                     "status", "SKIPPED",
                     "reason", "Collector dispatch did not succeed, so CloudSight readback was skipped."
             );
+        }
+        if (!CollectorEvidence.identifiable(dispatchRows(dispatch, scenario))) {
+            return verificationFromDispatch(scenario, dispatch,
+                    "The ingestion receipt does not contain persistent usage row IDs; independent current-run readback is not confirmed.");
         }
         if (configured(apiKey)) {
             try {
@@ -1247,8 +1257,8 @@ public class CloudSightHybridClient {
         for (int attempt = 1; attempt <= CLOUDSIGHT_VERIFY_ATTEMPTS; attempt++) {
             sleep(1500L * attempt);
             try {
-                Map<String, Object> verification = verifyScenario(token, scenario);
-                if ("SUCCESS".equals(String.valueOf(verification.get("status"))) || attempt == CLOUDSIGHT_VERIFY_ATTEMPTS) {
+                Map<String, Object> verification = verifyScenario(token, scenario, dispatch);
+                if ("SUCCESS".equals(String.valueOf(verification.get("status")))) {
                     return verification;
                 }
             } catch (RestClientException error) {
@@ -1296,7 +1306,8 @@ public class CloudSightHybridClient {
             }
             try {
                 Map<String, Object> payload = getJsonWithApiKey(url, apiKey);
-                readbackRows = rowsFromCollectorReadback(payload);
+                readbackRows = "SUCCESS".equals(CollectorEvidence.status(payload.get("status")))
+                        ? CollectorEvidence.exactReadback(rows, rowsFromCollectorReadback(payload)) : List.of();
                 if (!readbackRows.isEmpty()) {
                     break;
                 }
@@ -1318,7 +1329,8 @@ public class CloudSightHybridClient {
         }
         return Map.of(
                 "status", "SUCCESS",
-                "message", "CloudSight confirmed the matching stored row through collector/API-key readback.",
+                "message", "Independent CloudSight readback matched the exact persistent receipt row IDs.",
+                "evidence", "INDEPENDENT_READBACK",
                 "matchedLogs", readbackRows,
                 "latestLog", readbackRows.get(0),
                 "summary", Map.of(
@@ -1330,24 +1342,27 @@ public class CloudSightHybridClient {
     }
 
     private Map<String, Object> verificationFromDispatch(DemoScenario scenario, Map<String, Object> dispatch, String message) {
-        List<Map<String, Object>> rows = dispatchRows(dispatch, scenario);
-        if (rows.isEmpty()) {
-            return Map.of(
-                    "status", "PENDING",
-                    "message", message
-            );
+        if (!"SUCCESS".equals(CollectorEvidence.status(dispatch.get("status")))) {
+            return Map.of("status", "SKIPPED", "evidence", "UNCONFIRMED",
+                    "message", "Successful ingestion was not acknowledged; verification is skipped.");
         }
-        return Map.of(
-                "status", "SUCCESS",
-                "message", message,
-                "matchedLogs", rows,
-                "latestLog", rows.get(0),
-                "summary", Map.of(
-                        "provider", scenario.provider(),
-                        "serviceFamily", scenario.serviceFamily(),
-                        "source", "collector-relay"
-                )
-        );
+        long stored = CollectorEvidence.stored(CollectorEvidence.map(dispatch.get("result")));
+        if (stored < 0) return Map.of("status", "SKIPPED", "evidence", "UNCONFIRMED",
+                "message", "Successful ingestion was not acknowledged.");
+        if (stored == 0) return Map.of("status", "NO_NEW_ROWS", "evidence", "INGESTION_RECEIPT",
+                "message", "Ingestion acknowledged no newly stored rows; no new row can be independently verified.");
+        List<Map<String, Object>> rows = dispatchRows(dispatch, scenario);
+        Map<String,Object> verification = new LinkedHashMap<>();
+        verification.put("status", "RECEIPT_ONLY");
+        verification.put("evidence", "INGESTION_RECEIPT");
+        verification.put("message", message);
+        verification.put("stored", stored);
+        if (!rows.isEmpty()) {
+            verification.put("receiptRows", rows);
+        }
+        verification.put("summary", Map.of("provider", scenario.provider(),
+                "serviceFamily", scenario.serviceFamily(), "source", "collector-receipt"));
+        return verification;
     }
 
     private Map<String, Object> fallbackVerificationFromDispatch(
@@ -1364,44 +1379,7 @@ public class CloudSightHybridClient {
 
     @SuppressWarnings("unchecked")
     private List<Map<String, Object>> dispatchRows(Map<String, Object> dispatch, DemoScenario scenario) {
-        if (dispatch == null) {
-            return List.of();
-        }
-        Object result = dispatch.get("result");
-        if (!(result instanceof Map<?, ?> resultMap)) {
-            return List.of();
-        }
-        Object response = resultMap.get("response");
-        if (!(response instanceof Map<?, ?> responseMap)) {
-            return List.of();
-        }
-        Object results = responseMap.get("results");
-        if (!(results instanceof List<?> rows) || rows.isEmpty()) {
-            return List.of();
-        }
-
-        List<Map<String, Object>> normalized = new ArrayList<>();
-        for (Object row : rows) {
-            if (!(row instanceof Map<?, ?> sourceRow)) {
-                continue;
-            }
-            Map<String, Object> target = new LinkedHashMap<>();
-            target.put("timestamp", valueOrDefault(sourceRow, "timestamp", Instant.now().toString()));
-            target.put("service", valueOrDefault(sourceRow, "service", scenario.provider()));
-            target.put("inputEndpoint", valueOrDefault(sourceRow, "inputEndpoint", scenario.primaryEndpoint()));
-            target.put("outputEndpoint", valueOrDefault(sourceRow, "outputEndpoint", scenario.secondaryEndpoint()));
-            target.put("inputUnits", valueOrDefault(sourceRow, "inputUnits", 0));
-            target.put("outputUnits", valueOrDefault(sourceRow, "outputUnits", 0));
-            target.put("calculatedCost", valueOrDefault(sourceRow, "calculatedCost", "—"));
-            target.put("collectorName", sourceRow.get("collectorName"));
-            target.put("sourceType", sourceRow.get("sourceType"));
-            target.put("sourceReference", sourceRow.get("sourceReference"));
-            target.put("regionCode", sourceRow.get("regionCode"));
-            target.put("deploymentEnvironment", sourceRow.get("deploymentEnvironment"));
-            target.put("ingestionMode", valueOrDefault(sourceRow, "ingestionMode", "COLLECTOR"));
-            normalized.add(target);
-        }
-        return normalized;
+        return dispatch == null ? List.of() : CollectorEvidence.receiptRows(dispatch);
     }
 
     @SuppressWarnings("unchecked")
@@ -1440,11 +1418,8 @@ public class CloudSightHybridClient {
             }
             Map<String, Object> target = new LinkedHashMap<>((Map<String, Object>) sourceRow);
             target.putIfAbsent("provider", inferProvider(target));
-            target.putIfAbsent("status", "Stored");
-            Object sourceReference = target.get("sourceReference");
-            if ((sourceReference == null || String.valueOf(sourceReference).isBlank()) && target.get("resourceName") != null) {
-                target.put("sourceReference", target.get("resourceName"));
-            }
+            target.putIfAbsent("status", "Usage record");
+            target.put("evidence", "WORKSPACE_READBACK");
             normalized.add(target);
         }
         return normalized;
@@ -1468,11 +1443,6 @@ public class CloudSightHybridClient {
             return LIVE_AWS_PROVIDER;
         }
         return "Cloud";
-    }
-
-    private Object valueOrDefault(Map<?, ?> source, String key, Object fallback) {
-        Object value = source.get(key);
-        return value == null ? fallback : value;
     }
 
     private Map<String, Object> auditContextFor(String runId, DemoScenario scenario) {

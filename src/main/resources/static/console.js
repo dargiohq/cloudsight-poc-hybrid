@@ -291,6 +291,7 @@ function buildPreviewResult(scenario) {
   };
 
   return {
+    syntheticPreview: true,
     runId: scenario.provider === "GCP" ? "preview-gcp-live-1" : `${scenario.provider.toLowerCase()}-preview-run`,
     status: "SUCCESS",
     liveCall: {
@@ -454,23 +455,20 @@ function simulatorScenarioFor(provider) {
     AZURE: ["azure-blob", "azure-vm", "azure-functions", "azure-blob-live"],
     OPENAI: ["openai-usage"]
   }[normalized] || [];
-  const all = state.models.flatMap((model) => [model.liveScenario, ...model.serviceScenarios].filter(Boolean));
-  return preferred.map((id) => all.find((scenario) => scenario.id === id)).find(Boolean)
-    || all.find((scenario) => scenario.provider === normalized && scenario.executionMode !== "live-provider-call")
-    || all.find((scenario) => scenario.provider === normalized)
-    || all[0];
+  const all = state.models.flatMap(model=>[model.liveScenario,...model.serviceScenarios].filter(Boolean)).filter(scenario=>scenario.provider===normalized&&scenario.executionMode==="collector-replay");
+  return preferred.map(id=>all.find(scenario=>scenario.id===id)).find(Boolean)||all[0]||null;
 }
 
 async function runNoChargeSimulator() {
   const scenario = simulatorScenarioFor(state.simulatorProvider);
-  if (!scenario || !simulatorOutput) {
-    return;
-  }
+  if (!simulatorOutput) return;
+  if (!scenario) { simulatorOutput.textContent="No no-charge collector replay is available for this provider."; return; }
 
   const previousProvider = state.selectedProvider;
   const previousScenarioId = state.selectedScenarioId;
   state.selectedProvider = scenario.provider;
   state.selectedScenarioId = scenario.id;
+  state.lastRun=null; state.lastRunScenarioId=null; state.lastRunProvider=null;
   simulatorRunSelected.disabled = true;
   simulatorRunSelected.textContent = "Running proof...";
   simulatorOutput.textContent = `Running ${scenario.provider} ${scenario.serviceFamily} replay through CloudSight only...`;
@@ -494,8 +492,8 @@ async function runNoChargeSimulator() {
       result: {
         status: result.status || result.dispatch?.status || "UNKNOWN",
         runId: result.runId,
-        stored: result.dispatch?.result?.response?.stored || result.verification?.matchedLogs?.length || 0,
-        verification: result.verification?.status || "UNKNOWN"
+        stored: confirmedStored(result),
+        verification: verificationLabel(result)
       },
       inspectNext: ["Captured Rows", "Raw JSON", "Audit Trail", "API Explorer", "Main app /status"]
     }, null, 2);
@@ -512,8 +510,8 @@ async function runNoChargeSimulator() {
 }
 
 function formatCount(value) {
-  const number = Number(value || 0);
-  return Number.isFinite(number) ? number.toLocaleString() : String(value ?? "—");
+  if(value===null||value===undefined||value==="")return "—";
+  const number=Number(value);return Number.isFinite(number)?number.toLocaleString():String(value);
 }
 
 function providerLogoMarkup(provider) {
@@ -877,47 +875,109 @@ function renderSelectedScenario(options = {}) {
   }
 }
 
-function buildFlowItems(scenario, result) {
-  const provider = providerLabel(scenario.provider);
-  const isLive = scenario.executionMode === "live-provider-call";
-  const liveCall = result?.liveCall;
+function confirmedStored(result) {
+  if(result?.syntheticPreview===true)return null;
   const dispatch = result?.dispatch;
-  const verification = result?.verification;
-  const storedCount = dispatch?.result?.stored || dispatch?.result?.response?.stored;
+  return dispatch?.status === "SUCCESS" ? acknowledgedStored(dispatch.result) : null;
+}
 
-  const steps = [
-    {
-      title: "Trigger",
-      body: isLive
-        ? `${provider} produced a provider-style event for ${scenario.serviceFamily}.`
-        : `${provider} generated a safe provider-native collector payload for ${scenario.serviceFamily}.`
-    },
-    {
-      title: "Collector",
-      body: dispatch?.collectorUrl
-        ? `The ${provider} collector received the signal and normalized it before sending it to CloudSight.`
-        : `The ${provider} collector will normalize this signal into CloudSight endpoints.`
-    },
-    {
-      title: "CloudSight ingestion",
-      body: storedCount
-        ? `CloudSight accepted ${storedCount} event(s) and stored the normalized usage row.`
-        : `CloudSight will store the matching usage row once the collector dispatch completes.`
-    },
-    {
-      title: "Verification",
-      body: verification?.status && verification.status !== "SKIPPED"
-        ? verification?.fallback
-          ? "CloudSight confirmed the stored row for this exact run through collector-backed confirmation."
-          : `CloudSight verification returned ${verification.status}.`
-        : "The verification step checks usage, dashboard, or report readback for the matching entry."
-    }
-  ];
-
-  if (liveCall?.resource) {
-    steps[0].body += ` Resource proof: ${Object.entries(liveCall.resource).map(([key, value]) => `${key}=${value}`).join(", ")}.`;
+function acknowledgedStored(dispatchResult) {
+  const response = dispatchResult?.response;
+  if (dispatchResult?.status !== "SUCCESS" || dispatchResult.state != null || dispatchResult.jobId != null ||
+      response?.status !== "SUCCESS" ||
+      !Number.isSafeInteger(response.stored) || response.stored < 0 ||
+      (response.results != null && (!Array.isArray(response.results) ||
+        response.results.length !== response.stored ||
+        response.results.some(row => !row || typeof row !== "object" || Array.isArray(row))))) {
+    return null;
   }
-  return steps;
+  return response.stored;
+}
+
+function independentlyVerified(result) {
+  const count = confirmedStored(result);
+  const receipt = result?.dispatch?.result?.response?.results;
+  const matched = result?.verification?.matchedLogs;
+  if (!(count > 0) || result?.verification?.status !== "SUCCESS" ||
+      result?.verification?.evidence !== "INDEPENDENT_READBACK" ||
+      !Array.isArray(receipt) || !Array.isArray(matched) ||
+      receipt.length !== count || matched.length !== count) return false;
+  const ids = rows => rows.map(row => typeof row?.id === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.id) ? row.id.toLowerCase() : null);
+  const expected = ids(receipt), actual = ids(matched);
+  return !expected.includes(null) && !actual.includes(null) && new Set(expected).size === count &&
+    new Set(actual).size === count && expected.every(id => actual.includes(id)) &&
+    receipt.every(row => { const candidate=matched.find(other=>other.id.toLowerCase()===row.id.toLowerCase());
+      return candidate && ["service","inputEndpoint","outputEndpoint","collectorName","sourceType","sourceReference","regionCode","deploymentEnvironment","cloudAccountIdentifier","timestamp"].every(key=>row[key]==null||row[key]===candidate[key]); });
+}
+
+function evidenceMessage(result) {
+  if(result?.syntheticPreview===true)return "Synthetic layout preview only; no provider call, storage or independent readback occurred.";
+  if (Array.isArray(result?.results)) {
+    const total = result.results.length;
+    const acknowledged = result.results.filter(item => item.liveCall === "SUCCESS" && item.dispatch === "SUCCESS" && item.stored > 0).length;
+    const verified = result.results.filter(item => item.independentlyVerified).length;
+    return total ? `Selected provider proofs: ${acknowledged}/${total} acknowledged new rows; ${verified}/${total} independently verified.`
+      : "No configured live providers to run; no storage or verification occurred.";
+  }
+  const stored = confirmedStored(result);
+  const status = result?.dispatch?.status || result?.status || "UNKNOWN";
+  if (independentlyVerified(result)) return "Independent CloudSight readback matched the exact receipt row IDs.";
+  if (stored > 0) return `Ingestion receipt acknowledged ${stored} newly stored row(s). Independent current-run readback is not confirmed.`;
+  if (stored === 0) return "Ingestion acknowledged no newly stored rows; no new row has been verified.";
+  if (["PENDING", "ACCEPTED", "RUNNING"].includes(status)) return "Collector job is queued or pending. Storage and readback are unconfirmed.";
+  if (status === "RATE_LIMITED") return "Collector dispatch was rate-limited. Storage and readback are unconfirmed.";
+  if (status === "DRY_RUN") return "Dry run only; no stored row was acknowledged.";
+  return "No successful ingestion receipt or independent current-run readback was confirmed.";
+}
+
+function runOutcome(result) {
+  if(result?.syntheticPreview===true)return {tone:"warn",text:evidenceMessage(result)};
+  const stored = confirmedStored(result);
+  const status = result?.dispatch?.status || result?.status || "UNKNOWN";
+  if (independentlyVerified(result)) return {tone:"success", text:"Independent readback confirmed the current run."};
+  if (stored !== null) return {tone:"warn", text:evidenceMessage(result)};
+  if (["PENDING", "ACCEPTED", "RUNNING", "RATE_LIMITED", "DRY_RUN", "SKIPPED"].includes(status)) {
+    return {tone:"warn", text:evidenceMessage(result)};
+  }
+  return {tone:"error", text:evidenceMessage(result)};
+}
+
+function verificationLabel(result) {
+  if(result?.syntheticPreview===true)return "SYNTHETIC_PREVIEW";
+  if (independentlyVerified(result)) return "INDEPENDENT_READBACK";
+  const stored = confirmedStored(result);
+  if (stored === 0) return "NO_NEW_ROWS";
+  if (stored > 0) return "RECEIPT_ONLY";
+  return "UNCONFIRMED";
+}
+
+function buildFlowItems(scenario, result) {
+  const isLive = scenario?.executionMode === "live-provider-call";
+  const provider = scenario?.provider || "Cloud";
+  const liveCall = result?.liveCall;
+  const stored = confirmedStored(result);
+  const status = result?.dispatch?.status || result?.status;
+  const items = [
+    {title:"Trigger", body:isLive
+      ? liveCall?.status === "SUCCESS"
+        ? `${providerLabel(provider)} provider call succeeded. It is not billing verification.`
+        : "A real provider call is planned or unconfirmed."
+      : "Synthetic provider-shaped replay (not an actual provider operation)."},
+    {title:"Collector", body:result
+      ? stored !== null ? "Collector returned an explicit CloudSight ingestion acknowledgement."
+        : `Collector outcome: ${status || "UNKNOWN"}. No successful ingestion receipt confirmed.`
+      : "Collector will receive the signal after the test starts."},
+    {title:"CloudSight ingestion", body:result
+      ? stored !== null ? `Ingestion acknowledged ${stored} newly stored row(s).`
+        : "No newly stored rows have been acknowledged."
+      : "Waiting for an explicit ingestion acknowledgement."},
+    {title:"Verify", body:result ? evidenceMessage(result) : "Independent verification requires exact receipt row IDs and matching readback."}
+  ];
+  if (liveCall?.status === "SUCCESS" && liveCall.resource) {
+    items[0].body += ` Resource proof: ${Object.entries(liveCall.resource).map(([key, value]) => `${key}=${value}`).join(", ")}.`;
+  }
+  return items;
 }
 
 function renderFlowExplanation(scenario, result) {
@@ -930,118 +990,39 @@ function renderFlowExplanation(scenario, result) {
 }
 
 function renderResultSummary(result, scenario) {
-  if (!result) {
-    resultSummary.innerHTML = `
-      <span class="pill">${escapeHtml(providerLabel(scenario.provider))}</span>
-      <span class="pill">${escapeHtml(scenario.serviceFamily)}</span>
-      <span class="pill">${escapeHtml(scenario.executionMode)}</span>
-    `;
-    return;
+  const chips = [providerLabel(scenario.provider), scenario.serviceFamily];
+  if (!result) chips.push(scenario.executionMode);
+  else { const count=confirmedStored(result); chips.push(result.dispatch?.status || result.status || "UNKNOWN",verificationLabel(result));
+    if (result.liveCall?.status) chips.push("live:"+result.liveCall.status);
+    if(count!==null) chips.push("acknowledged:"+count);
   }
-
-  const dispatch = result.dispatch || {};
-  const verification = result.verification || {};
-  const liveCall = result.liveCall || {};
-  const chips = [
-    providerLabel(scenario.provider),
-    scenario.serviceFamily,
-    dispatch.status || result.status || "PENDING",
-    verification.status || "SKIPPED"
-  ];
-
-  if (liveCall.status) {
-    chips.push(`live:${liveCall.status}`);
-  }
-
-  const storedCount = result?.dispatch?.result?.response?.stored;
-  if (storedCount) {
-    chips.push(`stored:${storedCount}`);
-  }
-
-  resultSummary.innerHTML = chips.map((chip, index) => `
-    <span class="pill ${index >= 2 && /SUCCESS/i.test(chip) ? "pill-ok" : ""}">${escapeHtml(chip)}</span>
-  `).join("");
+  resultSummary.innerHTML=chips.map(chip=>`<span class="pill ${chip==="INDEPENDENT_READBACK"?"pill-ok":""}">${escapeHtml(chip)}</span>`).join("");
 }
 
 function renderResultNarrative(result, scenario) {
-  if (!result) {
-    resultNarrative.innerHTML = `
-      <div class="narrative-card">
-        <strong>Ready to run</strong>
-        <p>Use the button above to send the selected ${escapeHtml(scenario.serviceFamily)} proof through the ${escapeHtml(providerLabel(scenario.provider))} flow.</p>
-      </div>
-    `;
-    return;
-  }
-
-  const liveStatus = result.liveCall?.status || "SKIPPED";
-  const dispatchStatus = result.dispatch?.status || result.status || "UNKNOWN";
-  const verificationStatus = result.verification?.status || "SKIPPED";
-  const deliveryMode = result.dispatch?.result?.deliveryMode || "";
-  let message = "The run completed.";
-
-  if (liveStatus === "SUCCESS" && dispatchStatus === "SUCCESS" && deliveryMode === "COLLECTOR_USAGE_RELAY") {
-    message = "The provider-style proof succeeded and the collector relayed the normalized row into CloudSight successfully.";
-  } else if (liveStatus === "SUCCESS" && dispatchStatus === "SUCCESS" && verificationStatus === "SUCCESS" && result.verification?.fallback) {
-    message = "The provider-style proof succeeded, the collector stored the row in CloudSight, and this page is showing the exact captured row for the current run.";
-  } else if (liveStatus === "SUCCESS" && dispatchStatus === "SUCCESS" && verificationStatus === "SUCCESS") {
-    message = "The provider-style proof succeeded, the collector stored the signal in CloudSight, and the matching row was confirmed.";
-  } else if (liveStatus === "SUCCESS" && dispatchStatus === "SUCCESS") {
-    message = "The provider-style proof succeeded, the collector stored the signal, and the usage table below is showing the captured CloudSight row.";
-  } else if (liveStatus === "SUCCESS" && dispatchStatus === "RATE_LIMITED") {
-    message = "The provider-style proof succeeded, but CloudSight throttled the collector dispatch. Wait a few seconds and retry.";
-  } else if (liveStatus === "SUCCESS" && dispatchStatus === "ERROR") {
-    message = "The provider-style proof succeeded, but the collector dispatch failed before CloudSight could store the signal.";
-  } else if (dispatchStatus === "SUCCESS") {
-    message = "The collector replay succeeded, and the usage table below is showing the stored row.";
-  } else if (verificationStatus === "RATE_LIMITED") {
-    message = "The proof ran, but workspace readback was throttled, so the product confirmation view is temporarily delayed.";
-  }
-
-  resultNarrative.innerHTML = `
-    <div class="narrative-card">
-      <strong>${escapeHtml(message)}</strong>
-      <p>Live call: ${escapeHtml(liveStatus)}. Collector dispatch: ${escapeHtml(dispatchStatus)}. Product verification: ${escapeHtml(verificationStatus)}.${storedCountText(result)}</p>
-    </div>
-  `;
+  if (!result) {resultNarrative.innerHTML=`<div class="narrative-card"><strong>Ready to run</strong><p>Use the selected proof through the ${escapeHtml(providerLabel(scenario.provider))} flow.</p></div>`;return;}
+  resultNarrative.innerHTML=`<div class="narrative-card"><strong>${escapeHtml(evidenceMessage(result))}</strong>
+    <p>Live call: ${escapeHtml(result.liveCall?.status||"SKIPPED")}. Collector dispatch: ${escapeHtml(result.dispatch?.status||result.status||"UNKNOWN")}. Verification: ${escapeHtml(verificationLabel(result))}.${storedCountText(result)}</p></div>`;
 }
 
 function storedCountText(result) {
-  const stored = result?.dispatch?.result?.response?.stored;
-  return stored ? ` Stored rows: ${escapeHtml(String(stored))}.` : "";
+  const count=confirmedStored(result);
+  return count===null?"":` Acknowledged newly stored rows: ${escapeHtml(String(count))}.`;
 }
 
 function rowsFromDispatch(result, scenario) {
-  const rows = result?.dispatch?.result?.response?.results;
-  if (!Array.isArray(rows)) {
-    return [];
-  }
-  return rows.map((row) => ({
-    timestamp: row.timestamp || "—",
-    service: row.service || scenario.provider,
-    inputEndpoint: row.inputEndpoint || scenario.primaryEndpoint,
-    outputEndpoint: row.outputEndpoint || "—",
-    inputUnits: row.inputUnits || 0,
-    outputUnits: row.outputUnits || 0,
-    calculatedCost: row.calculatedCost ?? "—",
-    collectorName: row.collectorName || "",
-    sourceType: row.sourceType || "",
-    sourceReference: row.sourceReference || "",
-    regionCode: row.regionCode || "",
-    deploymentEnvironment: row.deploymentEnvironment || "",
-    ingestionMode: row.ingestionMode || "COLLECTOR"
-  }));
+  const rows=result?.dispatch?.result?.response?.results;
+  if (!(confirmedStored(result)>0)||!Array.isArray(rows)||!rows.every(row=>["service","timestamp","inputEndpoint","outputEndpoint"].every(key=>typeof row?.[key]==="string"&&row[key].trim()))) return [];
+  return rows.map(row=>({...row,evidence:"INGESTION_RECEIPT",status:"Receipt detail"}));
+}
+function rowsFromVerification(result, scenario) {
+  return independentlyVerified(result)?result.verification.matchedLogs.map(row=>({...row,evidence:"INDEPENDENT_READBACK",status:"Independent readback"})):[];
 }
 
 function rowsForResult(result, scenario) {
-  const matched = result?.verification?.matchedLogs;
-  const readbackRows = Array.isArray(matched)
-    ? matched
-    : result?.verification?.latestLog && Object.keys(result.verification.latestLog).length
-      ? [result.verification.latestLog]
-      : [];
-  const dispatchRows = rowsFromDispatch(result, scenario);
-  return readbackRows.length ? readbackRows : dispatchRows;
+  if(IS_STATIC_PREVIEW&&result?.syntheticPreview===true){const rows=result.dispatch?.result?.response?.results;return Array.isArray(rows)?rows.map(row=>({...row,status:"Synthetic sample",evidence:"SYNTHETIC_PREVIEW"})):[];}
+  const verified=rowsFromVerification(result,scenario);
+  return verified.length?verified:rowsFromDispatch(result,scenario);
 }
 
 function inferredProviderFromRow(row, scenario = {}) {
@@ -1063,7 +1044,7 @@ function localPreviewRows(rows) {
   return (rows || []).map((row) => ({
     ...row,
     provider: row.provider || inferredProviderFromRow(row),
-    status: row.status || "Stored"
+    status: "Synthetic sample"
   }));
 }
 
@@ -1083,30 +1064,12 @@ function renderUsageTable(result, scenario) {
     return;
   }
 
-  const matched = result?.verification?.matchedLogs;
-  const readbackRows = Array.isArray(matched)
-    ? matched
-    : result?.verification?.latestLog && Object.keys(result.verification.latestLog).length
-      ? [result.verification.latestLog]
-      : [];
-  const dispatchRows = rowsFromDispatch(result, scenario);
-  let rows = readbackRows.length ? readbackRows : dispatchRows;
-
-  if (IS_STATIC_PREVIEW && state.activePage === "captured-rows") {
-    rows = localPreviewRows(LOCAL_PREVIEW_DATA.capturedRows.rows).slice(0, 4);
-  } else if (IS_STATIC_PREVIEW && rows.length < 4) {
-    const previewRows = localPreviewRows(LOCAL_PREVIEW_DATA.capturedRows.rows);
-    const seen = new Set(rows.map((row) => `${row.service || ""}-${row.inputEndpoint || ""}-${row.timestamp || ""}`));
-    rows = [
-      ...localPreviewRows(rows),
-      ...previewRows.filter((row) => !seen.has(`${row.service || ""}-${row.inputEndpoint || ""}-${row.timestamp || ""}`))
-    ].slice(0, 4);
-  }
-
+  const readbackRows=rowsFromVerification(result,scenario);
+  let rows=rowsForResult(result,scenario);
+  const sample=IS_STATIC_PREVIEW&&(!result||result.syntheticPreview===true);
+  if(sample&&!result)rows=localPreviewRows(LOCAL_PREVIEW_DATA.capturedRows.rows).slice(0,4);
   if (!rows.length) {
-    usageTableMeta.textContent = result?.verification?.status === "RATE_LIMITED"
-      ? "CloudSight usage readback was rate-limited, so the latest matching rows are temporarily unavailable."
-      : `No captured usage rows are available yet for ${scenario?.primaryEndpoint || "this test"}.`;
+    usageTableMeta.textContent = result?evidenceMessage(result):`No captured usage rows are available yet for ${scenario?.primaryEndpoint || "this test"}.`;
     usageTableBody.innerHTML = `
       <tr>
         <td colspan="8" class="empty-table">Run a test and this table will highlight the latest CloudSight rows for the selected endpoint.</td>
@@ -1115,28 +1078,23 @@ function renderUsageTable(result, scenario) {
     return;
   }
 
-  if (readbackRows.length) {
-    usageTableMeta.textContent = result?.verification?.fallback
-      ? `Showing the latest ${rows.length} stored CloudSight row${rows.length === 1 ? "" : "s"} confirmed for this run on ${scenario.primaryEndpoint}.`
-      : `Showing the latest ${rows.length} CloudSight row${rows.length === 1 ? "" : "s"} matching ${scenario.primaryEndpoint}. The newest match is highlighted.`;
-  } else {
-    usageTableMeta.textContent = `Showing the stored CloudSight row${rows.length === 1 ? "" : "s"} returned by the collector for ${scenario.primaryEndpoint}.`;
-  }
-
+  usageTableMeta.textContent=sample?"Synthetic layout preview; not live data or current-run evidence."
+    :readbackRows.length?"Independent CloudSight readback matched exact current-run receipt row IDs."
+    :"Showing ingestion receipt details only; independent current-run readback is not confirmed.";
   usageTableBody.innerHTML = rows.map((row, index) => {
     const primary = row.inputEndpoint || row.primaryEndpoint || "—";
     const objectName = row.objectName || row.bucketObject || row.bucket || row.resourceName || row.outputEndpoint || row.secondaryEndpoint || "—";
-    const units = `${formatCount(row.inputUnits || row.primaryUnits || 0)} / ${formatCount(row.outputUnits || row.secondaryUnits || 0)}`;
+    const units = `${formatCount(row.inputUnits ?? row.primaryUnits)} / ${formatCount(row.outputUnits ?? row.secondaryUnits)}`;
     const cost = row.calculatedCost ?? row.estimatedCost ?? row.totalCost ?? "—";
     const when = row.timestamp || row.createdAt || row.recordedAt || "—";
     const provider = inferredProviderFromRow(row, scenario);
-    const status = row.status || row.dispatchStatus || "Stored";
+    const status = sample?"Synthetic sample":row.status || row.dispatchStatus || "Usage record";
     const statusClass = /ERROR|FAIL/i.test(status) ? "status-error" : /WARN|PENDING|RATE/i.test(status) ? "status-warn" : "status-ok";
     return `
       <tr class="${index === 0 ? "usage-row-highlight" : ""}">
         <td>${escapeHtml(when)}</td>
         <td><span class="cloud-cell">${escapeHtml(provider)}</span></td>
-        <td>${escapeHtml(row.service || row.serviceFamily || scenario.serviceFamily || provider)}</td>
+        <td>${escapeHtml(row.service || row.serviceFamily || "—")}</td>
         <td><strong>${escapeHtml(primary)}</strong></td>
         <td><span class="usage-secondary">${escapeHtml(objectName)}</span></td>
         <td><span class="status-chip ${statusClass}">${escapeHtml(status)}</span></td>
@@ -1151,7 +1109,7 @@ function normalizeCapturedRows(rows) {
   return (rows || []).map((row) => ({
     ...row,
     provider: providerLabel(inferredProviderFromRow(row)),
-    status: row.status || row.dispatchStatus || row.ingestionStatus || "Stored"
+    status: IS_STATIC_PREVIEW?"Synthetic sample":row.status || row.dispatchStatus || row.ingestionStatus || "Usage record"
   }));
 }
 
@@ -1203,13 +1161,13 @@ async function loadCapturedRows(options = {}) {
         query.set("search", searchQuery);
       }
       const payload = await json(`/demo/captured-rows?${query.toString()}`);
-      state.capturedRows = normalizeCapturedRows(payload.rows || []);
+      if(payload?.status!=="SUCCESS"||!Array.isArray(payload.rows)||payload.rows.some(row=>!row||typeof row!=="object"||Array.isArray(row)))throw Error(payload?.message||"CloudSight usage readback unavailable.");
+      state.capturedRows = normalizeCapturedRows(payload.rows);
     }
     state.capturedRowsLoaded = true;
   } catch (error) {
-    const fallbackRows = rowsForResult(state.lastRun, getSelectedScenario());
-    state.capturedRows = normalizeCapturedRows(fallbackRows);
-    state.capturedRowsLoaded = Boolean(fallbackRows.length);
+    state.capturedRows = [];
+    state.capturedRowsLoaded = false;
     state.capturedRowsError = error.message || String(error);
   } finally {
     state.capturedRowsLoading = false;
@@ -1301,9 +1259,9 @@ function renderCapturedRowsTable() {
   } else if (state.capturedRowsError && !rows.length) {
     usageTableMeta.textContent = `CloudSight rows are temporarily unavailable. ${state.capturedRowsError}`;
   } else if (state.capturedRowsError) {
-    usageTableMeta.textContent = `Showing fallback rows from the latest run. CloudSight refresh error: ${state.capturedRowsError}`;
+    usageTableMeta.textContent = `CloudSight workspace refresh error: ${state.capturedRowsError}`;
   } else {
-    usageTableMeta.textContent = `Showing ${rows.length} of ${state.capturedRows.length} latest stored row${state.capturedRows.length === 1 ? "" : "s"}.`;
+    usageTableMeta.textContent = IS_STATIC_PREVIEW?"Synthetic sample rows only — not live usage.":`Showing ${rows.length} of ${state.capturedRows.length} workspace usage records (not current-run verification).`;
   }
 
   if (!rows.length) {
@@ -1318,11 +1276,11 @@ function renderCapturedRowsTable() {
   usageTableBody.innerHTML = rows.map((row, index) => {
     const primary = row.inputEndpoint || row.primaryEndpoint || "—";
     const objectName = row.objectName || row.bucketObject || row.bucket || row.resourceName || row.sourceReference || row.outputEndpoint || row.secondaryEndpoint || "—";
-    const units = `${formatCount(row.inputUnits || row.primaryUnits || 0)} / ${formatCount(row.outputUnits || row.secondaryUnits || 0)}`;
+    const units = `${formatCount(row.inputUnits ?? row.primaryUnits)} / ${formatCount(row.outputUnits ?? row.secondaryUnits)}`;
     const cost = row.calculatedCost ?? row.estimatedCost ?? row.totalCost ?? "—";
     const when = row.timestamp || row.createdAt || row.recordedAt || "—";
     const provider = providerLabel(inferredProviderFromRow(row));
-    const status = row.status || row.dispatchStatus || "Stored";
+    const status = row.status || row.dispatchStatus || "Usage record";
     const statusClass = /ERROR|FAIL/i.test(status) ? "status-error" : /WARN|PENDING|RATE/i.test(status) ? "status-warn" : "status-ok";
     return `
       <tr class="${index === 0 ? "usage-row-highlight" : ""}">
@@ -1350,14 +1308,14 @@ function exportVisibleCapturedRows() {
     headers.map(csvValue).join(","),
     ...rows.map((row) => {
       const provider = providerLabel(inferredProviderFromRow(row));
-      const units = `${formatCount(row.inputUnits || row.primaryUnits || 0)} / ${formatCount(row.outputUnits || row.secondaryUnits || 0)}`;
+      const units = `${formatCount(row.inputUnits ?? row.primaryUnits)} / ${formatCount(row.outputUnits ?? row.secondaryUnits)}`;
       return [
         row.timestamp || row.createdAt || row.recordedAt || "",
         provider,
         row.service || row.serviceFamily || provider,
         row.inputEndpoint || row.primaryEndpoint || "",
         row.objectName || row.bucketObject || row.bucket || row.resourceName || row.sourceReference || "",
-        row.status || row.dispatchStatus || "Stored",
+        row.status || row.dispatchStatus || "Usage record",
         units,
         row.calculatedCost ?? row.estimatedCost ?? row.totalCost ?? ""
       ].map(csvValue).join(",");
@@ -1380,10 +1338,6 @@ function latestCapturedRows(limit = 5) {
     return rows.slice(0, limit);
   }
 
-  const runRows = normalizeCapturedRows(rowsForResult(state.lastRun, getSelectedScenario()));
-  if (runRows.length) {
-    return runRows.slice(0, limit);
-  }
 
   if (IS_STATIC_PREVIEW) {
     return normalizeCapturedRows(LOCAL_PREVIEW_DATA.capturedRows.rows).slice(0, limit);
@@ -1403,12 +1357,12 @@ function explorerRowsPayload(rows, source = "latest-captured-rows") {
   return {
     source,
     data: rows.map((row, index) => ({
-      id: rowIdentifier(row, index),
+      id: row.id ?? null,
       cloud: providerLabel(inferredProviderFromRow(row)),
       service: row.service || row.serviceFamily || inferredProviderFromRow(row),
       endpoint: row.inputEndpoint || row.primaryEndpoint || "—",
       object: row.objectName || row.bucketObject || row.bucket || row.resourceName || row.sourceReference || row.outputEndpoint || "—",
-      status: row.status || row.dispatchStatus || "Stored",
+      status: row.status || row.dispatchStatus || "Usage record",
       cost: row.calculatedCost ?? row.estimatedCost ?? row.totalCost ?? "—",
       timestamp: row.timestamp || row.createdAt || row.recordedAt || "—"
     })),
@@ -1506,8 +1460,12 @@ async function sendApiExplorerRequest() {
     const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
 
     if (path.startsWith("/demo/captured-rows")) {
+      if (!IS_STATIC_PREVIEW && (payload?.status!=="SUCCESS"||!Array.isArray(payload.rows)||payload.rows.some(row=>!row||typeof row!=="object"||Array.isArray(row)))) {
+        state.capturedRows=[];state.capturedRowsLoaded=false;state.capturedRowsError=payload?.message||"CloudSight usage readback unavailable.";
+        renderCapturedRowsTable();throw Error(state.capturedRowsError);
+      }
       state.capturedRows = normalizeCapturedRows(payload.rows || []);
-      state.capturedRowsLoaded = true;
+      state.capturedRowsError="";state.capturedRowsLoaded = true;
       renderCapturedRowsTable();
     }
 
@@ -1517,7 +1475,9 @@ async function sendApiExplorerRequest() {
       selectedProof: sampleRequestContract(getSelectedScenario() || {})
     }, null, 2);
     apiExplorerResponse.textContent = JSON.stringify(payload, null, 2);
-    setApiExplorerState("200 OK", "status-ok", `${elapsedMs} ms`);
+    const bodyStatus=payload?.status||payload?.dispatch?.status||"";
+    const label=IS_STATIC_PREVIEW?"Synthetic preview":/ERROR|RATE_LIMITED|PENDING|ACCEPTED|RUNNING/i.test(bodyStatus)?bodyStatus:"Request completed";
+    setApiExplorerState(label, /ERROR/i.test(label)?"status-error":"status-warn",IS_STATIC_PREVIEW?"No live request":`${elapsedMs} ms`);
     renderRawJsonPanel();
   } catch (error) {
     apiExplorerResponse.textContent = error.stack || String(error);
@@ -1753,10 +1713,10 @@ function overviewRowValue(row, scenario, key) {
     return row.timestamp || row.createdAt || row.recordedAt || "—";
   }
   if (key === "service") {
-    return row.service || row.serviceFamily || scenario.serviceFamily || scenario.provider || "—";
+    return row.service || row.serviceFamily || "—";
   }
   if (key === "endpoint") {
-    return row.inputEndpoint || row.primaryEndpoint || scenario.primaryEndpoint || "—";
+    return row.inputEndpoint || row.primaryEndpoint || "—";
   }
   if (key === "object") {
     return row.objectName || row.bucketObject || row.bucket || row.resourceName || row.sourceReference || row.outputEndpoint || "—";
@@ -1764,7 +1724,7 @@ function overviewRowValue(row, scenario, key) {
   if (key === "cost") {
     return row.calculatedCost ?? row.estimatedCost ?? row.totalCost ?? "—";
   }
-  return row.status || row.dispatchStatus || "Stored";
+  return row.status || row.dispatchStatus || "—";
 }
 
 function renderOverviewResultPreview() {
@@ -1817,8 +1777,8 @@ function renderOverviewResultPreview() {
 
   const liveStatus = result.liveCall?.status || (scenario.executionMode === "live-provider-call" ? "PENDING" : "SKIPPED");
   const dispatchStatus = result.dispatch?.status || result.status || "UNKNOWN";
-  const verificationStatus = result.verification?.status || "SKIPPED";
-  const isSuccess = dispatchStatus === "SUCCESS" && !/ERROR|FAIL/i.test(liveStatus);
+  const verificationStatus = verificationLabel(result);
+  const isSuccess = independentlyVerified(result);
   const rows = rowsForResult(result, scenario);
   const row = rows[0] || {};
   const runEvents = (state.auditEvents || []).filter((event) => event.runId && event.runId === result.runId).slice(0, 3);
@@ -1826,9 +1786,7 @@ function renderOverviewResultPreview() {
     ? runEvents.map((event) => ({
       time: event.recordedAt || "—",
       title: auditStage(event),
-      detail: event.primaryEndpoint
-        ? `${providerLabel(event.provider || scenario.provider)} ${event.primaryEndpoint} completed.`
-        : event.url || "CloudSight event recorded."
+      detail: auditMessage(event)
     }))
     : buildFlowItems(scenario, result).slice(0, 3).map((item) => ({
       time: "now",
@@ -1838,7 +1796,7 @@ function renderOverviewResultPreview() {
 
   overviewResultPreview.innerHTML = `
     <div class="success-note ${isSuccess ? "" : "success-note-warn"}">
-      <strong>${escapeHtml(isSuccess ? "The run completed successfully." : "The run needs attention.")}</strong>
+      <strong>${escapeHtml(evidenceMessage(result))}</strong>
       <span>Live call: ${escapeHtml(liveStatus)} · Collector: ${escapeHtml(dispatchStatus)} · Verification: ${escapeHtml(verificationStatus)}</span>
     </div>
     <div class="compact-table-block">
@@ -1898,7 +1856,7 @@ function renderApiExplorer(result, scenario) {
     apiExplorerResponse.textContent = rows.length
       ? JSON.stringify(explorerRowsPayload(rows), null, 2)
       : "Run a proof to inspect the latest collector result.";
-    setApiExplorerState(rows.length ? "200 OK" : "Idle", rows.length ? "status-ok" : "", rows.length ? "latest stored rows" : "");
+    setApiExplorerState(rows.length ? "Usage preview" : "Idle", "", rows.length ? "workspace records (not run verification)" : "");
     return;
   }
 
@@ -1915,120 +1873,74 @@ function renderApiExplorer(result, scenario) {
     apiExplorerResponse.textContent = rows.length
       ? JSON.stringify(explorerRowsPayload(rows), null, 2)
       : "Run a proof to inspect the latest collector result.";
-    setApiExplorerState(rows.length ? "200 OK" : "Ready", rows.length ? "status-ok" : "status-warn", rows.length ? "latest stored rows" : "Waiting for run");
+    setApiExplorerState(rows.length ? "Usage preview" : "Ready", "", rows.length ? "workspace records (not run verification)" : "Waiting for run");
     return;
   }
 
-  const responseStatus = result.dispatch?.status === "SUCCESS" || result.status === "SUCCESS" ? "200 OK" : "202 Accepted";
-  setApiExplorerState(responseStatus, responseStatus.startsWith("200") ? "status-ok" : "status-warn", "317 ms");
-
-  apiExplorerResponse.textContent = JSON.stringify({
-    data: [
-      {
-        id: result.runId,
-        cloud: providerLabel(scenario.provider),
-        service: scenario.serviceFamily,
-        endpoint: scenario.primaryEndpoint,
-        status: result.verification?.status || result.dispatch?.status || result.status || "UNKNOWN",
-        cost: result.verification?.latestLog?.calculatedCost
-          || rowsForResult(result, scenario)[0]?.calculatedCost
-          || result.dispatch?.result?.response?.estimatedCost
-          || result.dispatch?.result?.response?.cost
-          || "0.0004",
-        timestamp: result.verification?.latestLog?.timestamp || "2025-05-21T10:41:21.121Z"
-      }
-    ],
-    pagination: {
-      next: null,
-      nextToken: null
-    }
-  }, null, 2);
+  const label=verificationLabel(result);
+  const outcome=runOutcome(result);
+  setApiExplorerState(label,outcome.tone==="success"?"status-ok":"status-warn","Evidence status");
+  apiExplorerResponse.textContent=JSON.stringify({
+    source:"current-run-evidence",status:label,acknowledgedStored:confirmedStored(result),
+    message:evidenceMessage(result),data:rowsForResult(result,scenario)
+  },null,2);
 }
 
 function renderRunReadback(result, scenario) {
-  const verification = result?.verification || {};
-  const latestLog = verification.latestLog || {};
-  const hasLatestLog = latestLog && Object.keys(latestLog).length > 0;
-  const liveStatus = result?.liveCall?.status || "SKIPPED";
-  const dispatchStatus = result?.dispatch?.status || result?.status || "UNKNOWN";
-  const verificationStatus = verification.status || "SKIPPED";
-  const dispatchRows = rowsFromDispatch(result, scenario);
-  const hasStoredDispatchRow = dispatchRows.length > 0;
-
-  let title = "Run confirmation pending";
-  let note = "CloudSight has not confirmed a matching stored row yet.";
-
-  if (verificationStatus === "SUCCESS" && hasLatestLog) {
-    title = verification.fallback ? "Current run confirmed in CloudSight" : "Current run confirmed in CloudSight";
-    note = verification.fallback
-      ? `The collector returned a stored ${scenario.primaryEndpoint} row for this exact run, and the usage table below is showing it now.`
-      : `CloudSight returned a matching ${scenario.primaryEndpoint} row for this run.`;
-  } else if (dispatchStatus === "SUCCESS" && hasStoredDispatchRow) {
-    title = "CloudSight stored the row";
-    note = "The collector response already includes the stored CloudSight row for this run. The usage table below is using that captured row now.";
-  } else if (dispatchStatus === "SUCCESS") {
-    title = "Collector delivered the signal";
-    note = "CloudSight accepted the collector dispatch. Confirmation is still polling for the newest stored row.";
-  } else if (liveStatus === "SUCCESS" && dispatchStatus === "RATE_LIMITED") {
-    title = "Collector dispatch throttled";
-    note = "The provider-style proof succeeded, but the collector hit rate limiting before CloudSight could confirm the row.";
-  } else if (liveStatus === "SUCCESS" && dispatchStatus === "ERROR") {
-    title = "Collector dispatch failed";
-    note = "The provider-style proof succeeded, but the collector could not deliver the normalized signal to CloudSight.";
-  }
-
-  readbackNote.innerHTML = `
-    <div class="readback-pill ${verificationStatus === "SUCCESS" ? "ok" : dispatchStatus === "SUCCESS" ? "warn" : "neutral"}">
-      ${escapeHtml(title)}
-    </div>
-    <p>${escapeHtml(note)}</p>
-  `;
-
-  const cards = [
-    ["Confirmation mode", verification?.fallback ? "Collector confirmed" : verificationStatus === "SUCCESS" ? "Live" : hasStoredDispatchRow ? "Stored" : dispatchStatus === "SUCCESS" ? "Pending" : "Deferred"],
-    ["Matched endpoint", hasLatestLog ? (latestLog.inputEndpoint || scenario.primaryEndpoint || "—") : hasStoredDispatchRow ? (dispatchRows[0].inputEndpoint || scenario.primaryEndpoint || "—") : (scenario.primaryEndpoint || "—")],
-    ["Latest row cost", hasLatestLog ? String(latestLog.calculatedCost ?? latestLog.estimatedCost ?? "—") : hasStoredDispatchRow ? String(dispatchRows[0].calculatedCost ?? "—") : "—"],
-    ["Latest row time", hasLatestLog ? String(latestLog.timestamp || latestLog.createdAt || "—") : hasStoredDispatchRow ? String(dispatchRows[0].timestamp || "—") : "—"]
-  ];
-
-  overviewGrid.innerHTML = cards.map(([label, value]) => `
-    <div class="meta-card">
-      <div class="label">${label}</div>
-      <div class="value">${escapeHtml(typeof value === "number" ? formatCount(value) : value)}</div>
-    </div>
-  `).join("");
+  const status=verificationLabel(result);
+  const row=rowsForResult(result,scenario)[0]||{};
+  const title=status==="INDEPENDENT_READBACK"?"Independent current-run readback":status==="RECEIPT_ONLY"?"Ingestion receipt only":status==="NO_NEW_ROWS"?"No newly stored rows":"Storage and readback unconfirmed";
+  readbackNote.innerHTML=`<div class="readback-pill ${status==="INDEPENDENT_READBACK"?"ok":"warn"}">${escapeHtml(title)}</div><p>${escapeHtml(result?evidenceMessage(result):"Run a proof to obtain evidence.")}</p>`;
+  const cards=[["Confirmation mode",title],["Matched endpoint",row.inputEndpoint||"—"],["Latest row cost",String(row.calculatedCost??row.estimatedCost??"—")],["Latest row time",String(row.timestamp||row.createdAt||"—")]];
+  overviewGrid.innerHTML=cards.map(([label,value])=>`<div class="meta-card"><div class="label">${escapeHtml(label)}</div><div class="value">${escapeHtml(value)}</div></div>`).join("");
 }
 
 function auditStage(event) {
-  if ((event.url || "").includes("storage.googleapis.com") || (event.url || "").includes("amazonaws.com") || (event.url || "").includes("blob.core.windows.net")) {
-    return "Provider call";
-  }
-  if ((event.url || "").includes("collector-")) {
-    return "Collector received";
-  }
-  if ((event.url || "").includes("/api/collector/events")) {
-    return "Normalized";
-  }
-  if ((event.url || "").includes("/api/usage/logs")) {
-    return "Stored";
-  }
-  if ((event.url || "").includes("/api/dashboard") || (event.url || "").includes("/api/reports")) {
-    return "Verified";
-  }
-  if ((event.integrationOption || "").includes("collector")) {
-    return "Collector";
-  }
-  if ((event.url || "").includes("/auth/login")) {
-    return "Workspace auth";
-  }
-  if ((event.url || "").includes("/api/usage")) {
-    return "Usage ingestion";
-  }
-  if ((event.url || "").includes("/api/usage/summary")) {
-    return "Verification";
-  }
+  const url = event.url || "";
+  if (url.includes("/api/collector/readback")) return "Readback query";
+  if (url.includes("/api/collector/events")) return "Ingestion request";
+  if (url.includes("/auth/login")) return "Workspace auth";
+  if ((event.integrationOption || "").includes("collector")) return "Collector";
+  if (url.includes("googleapis.com") || url.includes("amazonaws.com") || url.includes("blob.core.windows.net") || url.includes("api.openai.com")) return "Provider call";
+  if (url.includes("/api/usage")) return "Usage";
   return "API call";
 }
+
+function auditIcon(event) {
+  const http = Number(event.responseStatus);
+  const body = event.responseBody && typeof event.responseBody === "object" ? event.responseBody : {};
+  if (http === 202 || ["ACCEPTED","RUNNING","PENDING"].includes(body.state || body.status)) return "…";
+  if (!(http >= 200 && http < 300) || ["ERROR","RATE_LIMITED"].includes(body.status) ||
+      ["ERROR","RATE_LIMITED"].includes(body.result?.status)) return "!";
+  return "o"; // HTTP exchange completed, not a verified usage row
+}
+
+function auditMessage(event) {
+  if(IS_STATIC_PREVIEW)return "Synthetic audit sample; no request performed.";
+  const stage = auditStage(event);
+  const body = event.responseBody && typeof event.responseBody === "object" ? event.responseBody : {};
+  const http = Number(event.responseStatus);
+  if (stage === "Collector") {
+    if (http === 202 || ["ACCEPTED","RUNNING","PENDING"].includes(body.state || body.status))
+      return "Collector job queued or pending; storage is unconfirmed.";
+    if (!(http >= 200 && http < 300)) return "Collector request failed or was not confirmed.";
+    const isJob = body.jobId != null || body.state != null;
+    const result = isJob ? body.state === "COMPLETED" && body.status === body.result?.status
+      ? body.result : {} : body;
+    const stored = acknowledgedStored(result);
+    if (stored !== null) return `Ingestion receipt acknowledged ${stored} newly stored row(s); independent readback is separate.`;
+    return body.status === "RATE_LIMITED" || result?.status === "RATE_LIMITED"
+      ? "Collector dispatch was rate-limited; storage is unconfirmed."
+      : "Collector response did not confirm ingestion.";
+  }
+  if (stage === "Readback query") return "Readback query response; independent verification requires an exact row ID match.";
+  if (stage === "Ingestion request") return "Ingestion request response; inspect its explicit acknowledgement.";
+  if (stage === "Provider call") return http >= 200 && http < 300
+    ? `Provider HTTP request succeeded: ${shortUrl(event.url || "")}. This does not verify ingestion or billing.`
+    : "Provider HTTP request failed or was not confirmed.";
+  return shortUrl(event.url || "");
+}
+
 
 function setBanner(text, tone = "idle") {
   runStatusBanner.className = `status-banner status-banner-${tone}`;
@@ -2042,6 +1954,7 @@ async function runSelected(options = {}) {
   }
 
   state.loadingScenarioId = scenario.id;
+  state.lastRun=null; state.lastRunScenarioId=null; state.lastRunProvider=null;
   if (!options.keepPage) {
     setActivePage("live-test", { skipScroll: true });
   }
@@ -2071,16 +1984,10 @@ async function runSelected(options = {}) {
     if (state.activePage === "captured-rows") {
       await loadCapturedRows({ force: true });
     }
-    const dispatchStatus = result.dispatch?.status || result.status || "UNKNOWN";
-    setBanner(
-      dispatchStatus === "SUCCESS"
-        ? `${scenario.serviceFamily} finished successfully. CloudSight accepted the signal.`
-        : dispatchStatus === "RATE_LIMITED"
-          ? `${scenario.serviceFamily} ran, but CloudSight throttled the collector dispatch. Try again in a few seconds.`
-          : `${scenario.serviceFamily} completed with an error. Review the CloudSight output panel for details.`,
-      dispatchStatus === "SUCCESS" ? "success" : dispatchStatus === "RATE_LIMITED" ? "warn" : "error"
-    );
+    const outcome=runOutcome(result);
+    setBanner(`${scenario.serviceFamily}: ${outcome.text}`,outcome.tone);
   } catch (error) {
+    rememberRun({scenario:{id:scenario.id,provider:scenario.provider},status:"ERROR"},scenario);
     renderResultNarrative({ status: "ERROR" }, scenario);
     resultPanel.textContent = error.stack || String(error);
     renderUsageTable(null, scenario);
@@ -2096,6 +2003,7 @@ async function runSelected(options = {}) {
 async function runRealtime() {
   const button = document.getElementById("runRealtime");
   state.runningAll = true;
+  state.lastRun=null; state.lastRunScenarioId=null; state.lastRunProvider=null;
   setActivePage("live-test", { skipScroll: true });
   button.disabled = true;
   button.textContent = "Running demo set…";
@@ -2116,23 +2024,20 @@ async function runRealtime() {
         provider,
         liveCall: result.liveCall?.status || "UNKNOWN",
         dispatch: result.dispatch?.status || result.status || "UNKNOWN",
-        stored: result.dispatch?.result?.response?.stored || 0,
-        verification: result.verification?.status || "UNKNOWN",
-        matched: (result.verification?.matchedLogs || []).length
+        stored: confirmedStored(result),
+        verification: verificationLabel(result),
+        independentlyVerified: independentlyVerified(result)
       });
       syncScenarioSurfaces({ resetBanner: false });
     }
-    const success = results.every((item) => item.liveCall === "SUCCESS" && item.dispatch === "SUCCESS" && item.stored >= 1);
+    const acknowledged=results.length>0&&results.every(item=>item.liveCall==="SUCCESS"&&item.dispatch==="SUCCESS"&&item.stored>0);
+    const success=acknowledged&&results.every(item=>item.independentlyVerified);
     resultPanel.textContent = JSON.stringify({ mode: "demo-set", results }, null, 2);
     resultSummary.innerHTML = `
       <span class="pill ${success ? "pill-ok" : "pill-warn"}">${escapeHtml(success ? "SUCCESS" : "PARTIAL")}</span>
       <span class="pill">${escapeHtml("AWS + GCP + AZURE")}</span>
     `;
-    renderResultNarrative({
-      dispatch: { status: success ? "SUCCESS" : "PARTIAL" },
-      verification: { status: success ? "SUCCESS" : "WARN" },
-      liveCall: { status: success ? "SUCCESS" : "PARTIAL" }
-    }, getSelectedScenario() || { serviceFamily: "Live demo set", provider: "Multi-cloud" });
+    renderResultNarrative({results}, getSelectedScenario() || { serviceFamily: "Live demo set", provider: "Multi-cloud" });
     const scenario = getSelectedScenario();
     if (scenario && state.lastRun) {
       renderFlowExplanation(scenario, state.lastRun);
@@ -2146,9 +2051,7 @@ async function runRealtime() {
       await loadCapturedRows({ force: true });
     }
     setBanner(
-      success
-        ? "AWS, GCP, and Azure all stored rows in CloudSight successfully."
-        : "The demo set finished, but one or more providers need another retry.",
+      results.length===0?"No configured live providers to run; no storage or verification occurred.":success?"All selected provider proofs independently verified.":evidenceMessage({results}),
       success ? "success" : "warn"
     );
   } catch (error) {
@@ -2176,7 +2079,7 @@ function renderOverviewCards(overview) {
     <p>${escapeHtml(note || `Readback mode: ${mode}`)}</p>
   `;
   const cards = [
-    ["Demo mode", authState === "CONNECTED" ? "Live + workspace" : authState === "DEGRADED" ? "Collector + cached" : "Collector confirmed"],
+    ["Demo mode", authState === "CONNECTED" ? "Live + workspace" : authState === "DEGRADED" ? "Workspace readback unavailable" : "Collector replay available"],
     ["Current spend", dashboard.currentSpend ?? "—"],
     ["Total requests", dashboard.totalRequests ?? usage.totalRequests ?? "—"],
     ["Providers connected", connections.providersConnected ?? "—"]
@@ -2201,22 +2104,14 @@ function renderAudit(events) {
     : "Recent calls will appear here. Matching events from the current run are highlighted.";
   auditPanel.innerHTML = ordered.map((event) => {
     const status = Number(event.responseStatus || 0);
-    const statusClass = status >= 400 ? "status-error" : status >= 300 ? "status-warn" : "status-ok";
+    const icon=auditIcon(event);
+    const statusClass=icon==="!"?"status-error":icon==="…"?"status-warn":"status-ok";
     const isMatch = runId && event.runId === runId;
     const stage = auditStage(event);
-    const detailMap = {
-      "Provider call": `${event.provider || "Cloud"} ${event.serviceFamily || event.primaryEndpoint || "provider"} API called successfully.`,
-      "Collector received": `Signal received by ${event.provider || "Cloud"} collector.`,
-      "Normalized": "Signal normalized and prepared.",
-      "Stored": "Row stored in CloudSight.",
-      "Verified": "Verification query confirmed row exists."
-    };
-    const detail = detailMap[stage] || (event.primaryEndpoint
-      ? `${event.provider || "Cloud"} ${event.primaryEndpoint} completed.`
-      : event.url || "CloudSight API event recorded.");
+    const detail=auditMessage(event);
     return `
       <div class="audit-item timeline-row ${isMatch ? "audit-item-match" : ""}">
-        <div class="timeline-status ${statusClass}">OK</div>
+        <div class="timeline-status ${statusClass}">${escapeHtml(icon)}</div>
         <div class="timeline-time">${escapeHtml(event.recordedAt || "—")}</div>
         <div class="timeline-content">
           <div class="timeline-title-row">
