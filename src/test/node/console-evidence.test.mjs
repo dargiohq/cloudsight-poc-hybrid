@@ -118,11 +118,49 @@ test("empty configured demo set cannot report success or retain prior current ru
 
 test("static playground copy distinguishes evidence and live actions, with refreshed asset version",()=>{
  const html=readFileSync(new URL("../../main/resources/static/console.html",import.meta.url),"utf8");
- assert.match(html,/console\.js\?v=23/);
+ assert.match(html,/console\.js\?v=24/);
  assert.match(html,/independently verified rows, ingestion receipts/);
  assert.match(html,/live provider actions may incur charges/i);
  assert.match(html,/A receipt alone is not\s+verified storage/);
  assert.match(html,/id="apiExplorerStatus" class="status-chip">Not run/);
  assert.match(html,/id="apiExplorerLatency" class="muted">—/);
  assert.doesNotMatch(html,/Each test uses bundled provider-style|shows the stored CloudSight row|>200 OK<|>317 ms</);
+});
+
+
+test("collector endpoint only links absolute credential-free HTTP(S) URLs",()=>{
+ const {run}=setup();
+ assert.equal(call(run,"safeHttpUrl","https://fixture.invalid/collector"),"https://fixture.invalid/collector");
+ assert.equal(call(run,"safeHttpUrl","http://127.0.0.1:8080/health"),"http://127.0.0.1:8080/health");
+ for(const value of ["mailto:fixture@example.invalid","file:///fixture","//fixture.invalid/path","http:fixture.invalid","https://fixture-user@fixture.invalid/","\t https://fixture.invalid/",null]){
+  assert.equal(call(run,"safeHttpUrl",value),null);
+  const html=call(run,"collectorEndpointMarkup",value);
+  assert.match(html,/Collector URL unavailable/);assert.doesNotMatch(html,/<a |href=/);
+ }
+ const html=call(run,"collectorEndpointMarkup","https://fixture.invalid/path?a=1&b=2");
+ assert.match(html,/href="https:\/\/fixture\.invalid\/path\?a=1&amp;b=2"/);assert.match(html,/noopener noreferrer/);
+});
+
+test("hero count containing markup-like text stays escaped",()=>{
+ const {run,node}=setup();
+ call(run,"renderHeroStats",{cloudSight:{connections:{collectorSummary:{healthyCollectors:"<fixture> & text"}}}});
+ const html=node("heroStats").innerHTML;
+ assert.match(html,/&lt;fixture&gt; &amp; text/);assert.doesNotMatch(html,/<fixture>/);
+});
+
+test("scenario selection attributes encode quote and angle characters",()=>{
+ const {run,node}=setup();
+ run('state.models=[{provider:"AZURE",collector:{collectorUrl:"https://fixture.invalid"},setup:{},catalog:{},serviceScenarios:[{id:"fixture\\\"<text>",provider:"AZURE",serviceFamily:"Functions",title:"Fixture",primaryEndpoint:"functions-execution",executionMode:"collector-replay"}]}];state.selectedProvider="AZURE";state.selectedScenarioId=null;renderSelectedProvider();renderOverviewPopularTests();');
+ assert.match(node("scenarioList").innerHTML,/data-scenario-select="fixture&quot;&lt;text&gt;"/);
+ assert.match(node("overviewPopularTests").innerHTML,/data-overview-scenario="fixture&quot;&lt;text&gt;"/);
+});
+
+test("CSV encodes formula-like text as literal and preserves quoted ordinary and true numeric values",()=>{
+ const {run}=setup();
+ for(const value of ["=fixture","+fixture","-fixture","@fixture","  =fixture","＝fixture","\tfixture","\rfixture"]){
+  assert.equal(call(run,"csvValue",value),'"\''+value+'"');
+ }
+ assert.equal(call(run,"csvValue",-12.34),'"-12.34"');
+ assert.equal(call(run,"csvValue",3),'"3"');
+ assert.equal(call(run,"csvValue",'plain,"quoted"'),'"plain,""quoted"""');
 });
