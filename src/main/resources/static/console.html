@@ -55,7 +55,7 @@
     <main class="workspace">
       <header class="workspace-topbar">
         <div class="environment-row">
-          <span class="live-pill">Free static demo</span>
+          <span class="live-pill">Demo workspace</span>
           <button class="region-pill" type="button">us-east-1</button>
         </div>
         <div class="toolbar-actions">
@@ -75,8 +75,9 @@
               <div class="hero-label">Overview</div>
               <h1>Multi-cloud Test Playground</h1>
               <p>
-                Run safe collector-first proofs for AWS, GCP, and Azure. Each test uses bundled provider-style
-                data, passes through the demo collector flow, and shows the stored CloudSight row on the right.
+                Explore collector-first proofs for AWS, GCP, and Azure. Replay tests use bundled provider-style data;
+                live tests and the demo set may call configured providers and incur charges. Results distinguish independently verified rows, ingestion receipts,
+                and unknown or pending evidence.
               </p>
             </div>
             <div class="hero-actions">
@@ -107,7 +108,7 @@
             <div class="proof-heading">
               <span>Step 2</span>
               <strong>Run the proof</strong>
-              <p>We call the provider, forward to the collector, and store the result.</p>
+              <p>Replay saved events or run a configured live test, then inspect the available collector evidence.</p>
             </div>
             <div id="overviewSelectedTestCard" class="selected-test-card"></div>
           </article>
@@ -116,7 +117,7 @@
             <div class="proof-heading">
               <span>Step 3</span>
               <strong>See the result</strong>
-              <p>Live status, captured row, and audit trail.</p>
+              <p>Status, receipt, and any independently matched workspace rows.</p>
             </div>
             <div id="overviewResultPreview"></div>
           </article>
@@ -125,7 +126,7 @@
         <section class="quick-actions-panel">
           <div class="tiny-label">Quick actions</div>
           <div class="quick-actions">
-            <button class="quick-card" type="button" id="quickRunDemoSetSecondary">Run demo set<span>Run all tests across clouds</span></button>
+            <button class="quick-card" type="button" id="quickRunDemoSetSecondary">Run demo set<span>Run configured live provider tests</span></button>
             <a class="quick-card" href="#live-test" data-nav-page="live-test">Live Test<span>Run a single test</span></a>
             <a class="quick-card" href="#captured-rows" data-nav-page="captured-rows">Captured Rows<span>Browse stored results</span></a>
             <a class="quick-card" href="#raw-json" data-nav-page="raw-json">Raw JSON<span>View collector payloads</span></a>
@@ -141,7 +142,7 @@
             <div>
               <div class="card-label">Live Test</div>
               <h1>Live Test</h1>
-              <p class="card-copy">Run a single test and verify the result in real time.</p>
+              <p class="card-copy">Run a single replay or live test and inspect its evidence. Live provider actions may incur charges.</p>
             </div>
           </div>
         </section>
@@ -190,7 +191,7 @@
             <section class="sub-card latest-run-card">
               <div class="tiny-label">Latest run</div>
               <div id="runStatusBanner" class="status-banner status-banner-idle">
-                Choose a service on the left, then run it to watch the provider-style event, collector dispatch, and the stored CloudSight row.
+                Choose a service, then run it to inspect the event, collector dispatch, and any receipt or independently matched row.
               </div>
               <div id="resultSummary" class="result-summary"></div>
               <div id="resultNarrative" class="result-narrative"></div>
@@ -209,7 +210,7 @@
             <div>
               <div class="card-label">Captured Rows</div>
               <h2>Browse the latest stored CloudSight rows</h2>
-              <p class="card-copy">Browse and search rows captured by the collector and normalized by CloudSight.</p>
+              <p class="card-copy">Browse and search independent workspace readback; these rows are not necessarily from the latest run.</p>
             </div>
             <button id="exportCapturedRows" class="toolbar-button secondary" type="button">Export CSV</button>
           </div>
@@ -236,7 +237,7 @@
             <button id="applyCapturedFilters" class="toolbar-button secondary" type="button">Filters</button>
           </div>
 
-          <div id="usageTableMeta" class="table-meta">Run a test to see the latest matching CloudSight rows.</div>
+          <div id="usageTableMeta" class="table-meta">Refresh to inspect workspace rows. Current-run matching is separately reported.</div>
           <div class="usage-table-wrap usage-table-wide">
             <table class="usage-table">
               <thead>
@@ -275,7 +276,7 @@
           <div class="section-topline">
             <div>
               <div class="card-label">Raw JSON</div>
-              <h2>View the full payload stored by CloudSight</h2>
+              <h2>View the available collector response and readback evidence</h2>
               <a class="inline-link compact-link" href="#captured-rows" data-nav-page="captured-rows">Back to Captured Rows</a>
             </div>
             <div class="toolbar-actions">
@@ -355,8 +356,8 @@
               <div class="code-card-head">
                 <div class="tiny-label">Response</div>
                 <div class="response-status-line">
-                  <span id="apiExplorerStatus" class="status-chip status-ok">200 OK</span>
-                  <span id="apiExplorerLatency" class="muted">317 ms</span>
+                  <span id="apiExplorerStatus" class="status-chip">Not run</span>
+                  <span id="apiExplorerLatency" class="muted">—</span>
                 </div>
               </div>
               <pre id="apiExplorerResponse" class="mini-code">Run a proof to inspect the latest collector result.</pre>
@@ -376,7 +377,7 @@
               demo flow, go-live plan, and the exact proof points a client should validate before production.
             </p>
             <div class="architecture-hero-actions">
-              <a class="toolbar-button primary" href="#live-test" data-nav-page="live-test">Run safe proof</a>
+              <a class="toolbar-button primary" href="#live-test" data-nav-page="live-test">Inspect test options</a>
               <a class="toolbar-button secondary" href="#api-explorer" data-nav-page="api-explorer">Inspect API</a>
             </div>
           </div>
@@ -429,8 +430,8 @@
             <p>
               A serious client should not start by giving broad cloud permissions. They should first run a
               dry-run proof. CloudSight can replay realistic AWS, GCP, Azure, OpenAI, or internal-service
-              events into the collector contract without creating cloud resources. That proves ingestion,
-              normalization, dashboards, reports, and audit before production access is considered.
+              events into the collector contract without creating cloud resources. Validate ingestion receipts,
+              independent readback where available, dashboards, reports, and audit before production access is considered.
             </p>
           </article>
         </section>
@@ -615,7 +616,7 @@
             <div>
               <div class="card-label">Integration Blueprint</div>
               <h2>How a client starts from scratch</h2>
-              <p class="card-copy">The recommended path moves from zero-risk proof to production telemetry in controlled stages.</p>
+              <p class="card-copy">The recommended path moves from saved replay evidence to production telemetry in controlled stages.</p>
             </div>
           </div>
           <div class="integration-lanes architecture-lanes-premium">
@@ -633,8 +634,8 @@
               <h3>Dry-run proof</h3>
               <p>
                 Replay saved provider-like events through the CloudSight API and collector contract. Validate
-                captured rows, raw JSON, audit trail, dashboards, reports, allocation, and usage charts without
-                cloud provider writes or charges.
+                available receipt and independent readback evidence, dashboards, reports, allocation, and usage charts.
+                Replay uses saved data without provider calls; live actions are separate and may incur charges.
               </p>
             </article>
             <article>
@@ -688,22 +689,22 @@
           </article>
           <article class="architecture-card">
             <div class="card-label">Readback Example</div>
-            <h2>What CloudSight returns</h2>
+            <h2>Illustrative evidence response</h2>
             <pre class="architecture-code">{
   "status": "SUCCESS",
   "stored": 1,
   "provider": "AWS",
   "message": "Usage event accepted",
-  "readback": {
-    "matched": 1,
-    "latestSource": "apigw-prod-orders-10am"
+  "verification": {
+    "status": "RECEIPT_ONLY",
+    "evidence": "INGESTION_RECEIPT"
   }
 }</pre>
             <div class="architecture-mini-grid">
               <div><strong>Dashboard</strong><span>KPI cards and spend trend update.</span></div>
               <div><strong>Usage</strong><span>Row appears by provider, endpoint, and date range.</span></div>
               <div><strong>Reports</strong><span>Finance exports include the normalized cost.</span></div>
-              <div><strong>Audit</strong><span>Trace proves collector receipt and DB write.</span></div>
+              <div><strong>Audit</strong><span>Receipt confirms reported ingestion; independent row IDs are required to verify current-run readback.</span></div>
             </div>
           </article>
         </section>
@@ -795,9 +796,9 @@
             <h2>Proof checklist</h2>
             <ul class="architecture-checklist">
               <li>Collector receives a sample event.</li>
-              <li>CloudSight stores a usage row.</li>
+              <li>Check the ingestion receipt and independently match any new row IDs.</li>
               <li>Raw JSON matches expected provider/service fields.</li>
-              <li>Audit trail shows provider, collector, ingestion, and verification steps.</li>
+              <li>Audit trail distinguishes observed steps from pending or unavailable evidence.</li>
               <li>Dashboard, usage explorer, report, and allocation views reflect the event.</li>
               <li>Dry-run passes before any real provider write action is enabled.</li>
             </ul>
@@ -831,8 +832,8 @@
             <div>
               <h3>Risk handling</h3>
               <p>
-                "We can prove the full data path with dry-run and replay events first. That means no real
-                provider writes and no unexpected cloud charges during evaluation."
+                "We evaluate the data path using saved replay events first, without provider API calls.
+                A receipt is not independent readback; live provider tests are separate and may incur charges."
               </p>
             </div>
             <div>
@@ -882,7 +883,7 @@
             <div><strong>Usability</strong><span>Finance can generate reports; Engineering can filter by service, endpoint, region, environment, and date.</span></div>
             <div><strong>Ownership</strong><span>Rows carry team, product, project, customer, or cost-center tags where available.</span></div>
             <div><strong>Operations</strong><span>Health page, smoke test, backups, restore rehearsal, and collector key rotation process exist.</span></div>
-            <div><strong>Cost safety</strong><span>Dry-run and replay flows are proven before any real provider write or paid provider action is enabled.</span></div>
+            <div><strong>Cost safety</strong><span>Validate dry-run and replay flows before enabling real provider writes or paid provider actions.</span></div>
           </div>
         </section>
 
@@ -903,7 +904,7 @@
           <article class="architecture-card">
             <h2>Next actions in this playground</h2>
             <div class="architecture-action-list">
-              <a href="#live-test" data-nav-page="live-test">Run a safe live test</a>
+              <a href="#live-test" data-nav-page="live-test">Inspect replay and live test options</a>
               <a href="#captured-rows" data-nav-page="captured-rows">Review captured rows</a>
               <a href="#raw-json" data-nav-page="raw-json">Inspect raw JSON</a>
               <a href="#audit-trail" data-nav-page="audit-trail">Trace the audit trail</a>
@@ -960,9 +961,9 @@
               <div class="card-label">No-charge simulator</div>
               <h2>Prove CloudSight without touching cloud providers</h2>
               <p class="card-copy">
-                Pick a provider and replay a realistic saved event through the CloudSight collector path. This validates
-                ingestion, normalization, database write, dashboard readback, raw JSON, and audit trail without AWS,
-                GCP, Azure, OpenAI, or OCI API calls.
+                Pick a provider and replay an available saved event through the CloudSight collector path, without provider API calls.
+                Review ingestion receipts and independently matched workspace rows where available. A receipt alone is not
+                verified storage, and unavailable evidence remains unknown.
               </p>
             </div>
             <button id="simulatorRunSelected" class="toolbar-button primary" type="button">Run no-charge proof</button>
@@ -970,9 +971,9 @@
 
           <div class="architecture-scorecard simulator-scorecard">
             <div><strong>0</strong><span>provider APIs called</span></div>
-            <div><strong>4</strong><span>supported providers</span></div>
+            <div><strong>4</strong><span>provider choices (where replay is available)</span></div>
             <div><strong>1</strong><span>collector contract</span></div>
-            <div><strong>Full</strong><span>dashboard readback</span></div>
+            <div><strong>Separate</strong><span>independent readback</span></div>
           </div>
 
           <div class="simulator-provider-grid" id="simulatorProviderGrid">
@@ -1005,8 +1006,8 @@
                 <li>Build a saved provider-like event.</li>
                 <li>Send it to the CloudSight collector route.</li>
                 <li>Normalize provider, service, endpoint, units, tags, and cost.</li>
-                <li>Write one row into the CloudSight workspace.</li>
-                <li>Verify dashboard, usage, report, raw JSON, and audit readback.</li>
+                <li>Inspect the ingestion receipt; it may report zero or more new rows.</li>
+                <li>Inspect independent workspace readback where exact receipt row IDs match.</li>
               </ol>
             </article>
             <article class="architecture-card">
@@ -1112,6 +1113,6 @@
     </main>
   </div>
 
-  <script src="./console.js?v=22" defer></script>
+  <script src="./console.js?v=23" defer></script>
 </body>
 </html>
